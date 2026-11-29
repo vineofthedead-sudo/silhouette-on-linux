@@ -490,7 +490,7 @@ fn send(
     }
     let pen = matches!(lines, LinesArg::Sketch);
     let (kind, index) = to.split_once(':').map_or((to, None), |(k, v)| (k, v.parse().ok()));
-    let usb_info = if kind == "usb" {
+    let usb_info = if kind == "usb" && !dry_run {
         let devs = ss_device::enumerate()?;
         let i = index.unwrap_or(0);
         let Some(info) = devs.get(i).cloned() else {

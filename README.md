@@ -41,7 +41,7 @@ protocol — no Windows, no Wine, no virtual machine.
 | DXF import & export | ✅ Implemented | |
 | Native project format (`.ssrs`) | ✅ Implemented | Lossless JSON format, versioned |
 | GPGL job generation | ✅ Implemented | Force, speed, passes, blade depth (`TC` / Era 3 `TJ`/`TF`), blade offset, overcut, perforation dashes, media clipping, multi-stage tool/pause sequences, cut-order optimisation; images are never cut |
-| USB cutter communication | 🚧 Partial / verified on Cameo 1 & 2 | Full libusb transport (`usblp` auto-detach) + job runner; Cameo 1 (`0b4d:1121`) and Cameo 2 (`0b4d:112b`) verified live on Linux; Cameo 4 (`0b4d:1137`) Era 3 wakeup, tool detection, and AutoBlade GPGL calibrated |
+| USB cutter communication | ✅ Verified on Cameo 1, 2 & 4 | Full libusb transport (`usblp` auto-detach) + job runner; Cameo 1 (`0b4d:1121`), Cameo 2 (`0b4d:112b`), and Cameo 4 (`0b4d:1137`, Era 3 wakeup, `ss-cli probe` optical tool detection, and `ManualBlade` cut) verified live on Linux |
 | Dual-carriage (tool holder 2) | 🚧 Partial / experimental | GPGL sequences and Era 3 tool queries implemented; unverified on live cut |
 | Print & Cut (registration marks) | 🚧 Partial / experimental | Type 1 marks on the canvas and in SVG export; GPGL mark search (automatic or manual) checked against inkscape-silhouette's values. **Not yet tested on a cutter** |
 | Printing | ❌ Not yet implemented | Export SVG (marks included) and print it from another program |

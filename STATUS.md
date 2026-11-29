@@ -16,7 +16,7 @@ tool rail, collapsible right dock and mocked Send panel.
 | SVG / DXF | Stable | Round-trip tests |
 | GPGL encoding | Stable in tests | Golden tests replayed through the interpreter; Era 3 Cameo 4 AutoBlade protocol calibrated from USB capture |
 | Print & Cut | **Experimental** | Golden tests against inkscape-silhouette values; virtual cutter only |
-| USB cutting | **Cameo 1 & 2 verified live; Cameo 4 calibrated** | Cameo 1 (`0b4d:1121`) and Cameo 2 (`0b4d:112b`) verified live on Linux (`usblp` auto-detach); Cameo 4 (`0b4d:1137`) Era 3 handshake, tool detection, and AutoBlade GPGL calibrated and virtual-cutter tested; GUI Send output remains mocked/gated for safety |
+| USB cutting | **Cameo 1, 2 & 4 verified live** | Cameo 1 (`0b4d:1121`), Cameo 2 (`0b4d:112b`), and Cameo 4 (`0b4d:1137`, Era 3) all verified live on Linux (`usblp` auto-detach, `ss-cli probe` Carriage 1 optical states `Empty` / `UnknownCode(255)` / `ManualBlade`, and physical cuts via `ss-cli send`); GUI Send output remains mocked/gated for safety |
 
 ## V5 UI and tool states
 
@@ -68,9 +68,8 @@ The right dock is a set of collapsible panels: Tool Options (contextual for Edit
 
 ### Remaining items
 
-- USB hardware validation: live USB transport and Print & Cut optical mark
-  search remain untested on physical hardware (use `ss-cli send` or `ss-device`
-  when a cutter is attached).
+- **GUI live USB Send:** Wire live USB device selection, Era 3 `Protocol` / tool probing, and background `spawn_cut_job` execution into the GUI Send panel (currently gated behind the Virtual Cutter / `.gpgl` export controls).
+- **Hardware edge cases:** Live AutoBlade depth-tapping on Cameo 4, Carriage 2 dual-tool cuts, and Print & Cut optical registration mark search (`TB`) remain untested on physical hardware.
 
 ## Tests
 
@@ -86,13 +85,18 @@ The right dock is a set of collapsible panels: Tool Options (contextual for Edit
 
 ## Hardware
 
-Cameo 1 (`0x0b4d:0x1121`, firmware `CAMEO V1.10`) and Cameo 2 (`0x0b4d:0x112b`,
-firmware `CAMEO 2 V1.20`) have been verified live on Linux over USB (`Class=7`
-`usblp` auto-detach, Bulk OUT `0x01` / IN `0x82`). Cameo 4 (`0x0b4d:0x1137`,
-firmware `CAMEO 4 V1.20`) Era 3 wakeup (`\x1b\x11`), optical tool queries
-(`\x1b\x15` / `\x1b\x16`), and AutoBlade GPGL (`TG1`, `TJ`, `TF`, `L0`) have
-been calibrated from USB captures and verified against the virtual cutter and
-`ss-cli probe`. Always test first on scrap material with low force; see
+Cameo 1 (`0x0b4d:0x1121`, firmware `CAMEO V1.10`), Cameo 2 (`0x0b4d:0x112b`,
+firmware `CAMEO 2 V1.20`), and Cameo 4 (`0x0b4d:0x1137`, firmware `CAMEO 4 V1.20`,
+Era 3) are all verified live on Linux over USB (`Class=7` `usblp` auto-detach,
+Bulk OUT `0x01` / IN `0x82`):
+- **Cameo 1 & 2:** Live detection and physical cuts verified.
+- **Cameo 4 (Era 3):** `ss-cli probe` verified Carriage 1 optical sensor states
+  (`Empty`, `UnknownCode(255)` partially seated, `ManualBlade` fully seated), and
+  `ss-cli send` verified live Era 3 GPGL execution (skipping AutoBlade tapping
+  for `ManualBlade`, cutting a closed 30 × 30 mm square, and returning home via
+  `L0`/`H`).
+
+Always test first on scrap material with low force; see
 [DISCLAIMER.md](DISCLAIMER.md).
 
 ## GUI checks
