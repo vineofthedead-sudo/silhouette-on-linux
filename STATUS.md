@@ -10,13 +10,13 @@ tool rail, collapsible right dock and mocked Send panel.
 | Editing, canvas, layers | Stable | Editor unit tests; GUI exercised under Xvfb |
 | V5 tool rail and dock | Working | `Edit Points`, `Knife`, `Eraser`, and `Auto-Trace` unit-tested in `ss-geom` and `ss-doc`; wired in `ss-app` |
 | Text tool | Working | `ss-text` unit tests; created, edited and restyled in the GUI |
-| Images, background, Auto-Trace | Working | Real-file tests (612 placed images in 137 files); `Auto-Trace` contour extraction tested on synthetic bitmaps |
+| Images, background, Auto-Trace | Working | Real-file tests (612 placed images in 137 files); sub-pixel grayscale Marching Squares + chord-aware corner detection tested on anti-aliased circles and rectangles |
 | `.studio3` / `.studio` reading | Stable | 178 real-world and 39 stock files parsed; gradients, patterns, strokes, and thumbnail fidelity verified against embedded previews |
 | `.craft` read/write | Working | Round-trip tests; checked against the companion project's own code |
 | SVG / DXF | Stable | Round-trip tests |
 | GPGL encoding | Stable in tests | Golden tests replayed through the interpreter; Era 3 Cameo 4 AutoBlade protocol calibrated from USB capture |
 | Print & Cut | **Experimental** | Golden tests against inkscape-silhouette values; virtual cutter only |
-| USB cutting | **Cameo 1, 2 & 4 verified live** | Cameo 1 (`0b4d:1121`), Cameo 2 (`0b4d:112b`), and Cameo 4 (`0b4d:1137`, Era 3) all verified live on Linux (`usblp` auto-detach, `ss-cli probe` Carriage 1 optical states `Empty` / `UnknownCode(255)` / `ManualBlade`, and physical cuts via `ss-cli send`); GUI Send output remains mocked/gated for safety |
+| USB cutting | **Cameo 1, 2 & 4 verified live; wired in GUI** | Cameo 1 (`0b4d:1121`), Cameo 2 (`0b4d:112b`), and Cameo 4 (`0b4d:1137`, Era 3) verified live via `ss-cli`; GUI Send panel wired for USB scanning, Era 3 tool probing, `Passes (1–5)`, `Blade Depth`, pre-send summary, progress bar, and cancel |
 
 ## V5 UI and tool states
 
@@ -60,15 +60,10 @@ The right dock is a set of collapsible panels: Tool Options (contextual for Edit
     restore defaults.
   - **Send (3)**: Setup instructions, Print & Cut registration marks toggle and
     alignment (`Auto Search` / `Manual`), and Send action.
-  - **Send to (Output controls)**: Reconnected non-hardware backends for **Virtual
-    Cutter** simulation, live **Tool Path Preview** overlay on the canvas (aligned
-    to registration marks when enabled), and **Export `.gpgl` File…**. Live USB
-    device scanning and cutting remain disabled behind a safe mock toggle until
-    physical hardware testing.
+  - **Send to (Output controls)**: Supports **Virtual Cutter** simulation, live **Tool Path Preview** overlay on the canvas (aligned to registration marks when enabled), **Export `.gpgl` File…**, and **USB Cutter** (`Refresh USB`, `Probe`, Era 3 Carriage 1/2 tool readout, automatic `Classic`/`Era3` protocol selection, pre-send safety summary, progress bar, and cancel).
 
 ### Remaining items
 
-- **GUI live USB Send:** Wire live USB device selection, Era 3 `Protocol` / tool probing, and background `spawn_cut_job` execution into the GUI Send panel (currently gated behind the Virtual Cutter / `.gpgl` export controls).
 - **Hardware edge cases:** Live AutoBlade depth-tapping on Cameo 4, Carriage 2 dual-tool cuts, and Print & Cut optical registration mark search (`TB`) remain untested on physical hardware.
 
 ## Tests

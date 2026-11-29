@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use kurbo::{BezPath, Point};
 
 use crate::boolean::contour_area;
-use crate::fit::{FitOptions, fit_contour};
+use crate::fit::{FitOptions, fit_contour_with, turn_angle};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TraceOptions {
@@ -169,9 +169,25 @@ fn simplify_loop(pts: &[Point], eps: f64) -> Vec<Point> {
     pts.iter().zip(keep).filter_map(|(p, k)| k.then_some(*p)).collect()
 }
 
-fn to_path(loop_pts: &[Point], smoothing: f64) -> BezPath {
+fn chord_point(pts: &[Point], start: usize, step: isize, min_dist: f64) -> Point {
+    let n = pts.len() as isize;
+    let mut acc = 0.0;
+    let mut idx = start as isize;
+    for _ in 0..4 {
+        let next = (idx + step).rem_euclid(n);
+        acc += pts[idx as usize].distance(pts[next as usize]);
+        idx = next;
+        if acc >= min_dist || idx == start as isize {
+            break;
+        }
+    }
+    pts[idx as usize]
+}
+
+fn to_path(loop_pts: &[Point], smoothing: f64, subpixel: bool) -> BezPath {
     let s = smoothing.clamp(0.0, 1.0);
-    let pts = simplify_loop(loop_pts, 0.6 + 0.6 * s);
+    let eps = if subpixel { 0.15 + 0.35 * s } else { 0.6 + 0.6 * s };
+    let pts = if subpixel || s >= 0.01 { simplify_loop(loop_pts, eps) } else { loop_pts.to_vec() };
     if s < 0.01 || pts.len() < 4 {
         let mut p = BezPath::new();
         p.move_to(pts[0]);
@@ -181,8 +197,194 @@ fn to_path(loop_pts: &[Point], smoothing: f64) -> BezPath {
         p.close_path();
         return p;
     }
-    let opts = FitOptions { max_error: 0.3 + 0.8 * s, corner_angle: 0.35 + 0.35 * s, line_tolerance: 0.1 + 0.3 * s };
-    fit_contour(&pts, true, &opts)
+    let corner_angle = if subpixel { 0.55 + 0.45 * s } else { 0.35 + 0.35 * s };
+    let opts = FitOptions {
+        max_error: if subpixel { 0.25 + 0.65 * s } else { 0.3 + 0.8 * s },
+        corner_angle,
+        line_tolerance: 0.1 + 0.25 * s,
+    };
+    fit_contour_with(&pts, true, &opts, |poly, i| {
+        let n = poly.len();
+        let prev = poly[(i + n - 1) % n];
+        let curr = poly[i];
+        let next = poly[(i + 1) % n];
+        let local = turn_angle(curr - prev, next - curr);
+        if !subpixel {
+            return local > corner_angle;
+        }
+        let in_len = curr.distance(prev);
+        let out_len = next.distance(curr);
+        if in_len >= 4.0 && out_len >= 4.0 && local > 0.40 {
+            return true;
+        }
+        if local <= corner_angle {
+            return false;
+        }
+        let back = chord_point(poly, i, -1, 3.0);
+        let fwd = chord_point(poly, i, 1, 3.0);
+        turn_angle(curr - back, fwd - curr) > corner_angle
+    })
+}
+
+/// Signed scalar field from RGBA: positive is inside, negative is outside.
+fn signed_field_from_rgba(rgba: &[u8], width: usize, height: usize, threshold: u8, invert: bool) -> Vec<f64> {
+    let px = rgba.as_chunks::<4>().0.iter().take(width * height);
+    let has_alpha = px.clone().any(|p| p[3] < 250);
+    let thresh = f64::from(threshold);
+    px.map(|p| {
+        let s = if has_alpha {
+            f64::from(p[3]) - f64::from(threshold.max(1)) + 0.01
+        } else {
+            let lum = (f64::from(p[0]) * 299.0 + f64::from(p[1]) * 587.0 + f64::from(p[2]) * 114.0) / 1000.0;
+            (thresh - 0.5) - lum
+        };
+        if invert { -s } else { s }
+    })
+    .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EdgeKey {
+    horiz: bool,
+    x: isize,
+    y: isize,
+}
+
+fn interp_edge(a: Point, b: Point, va: f64, vb: f64) -> Point {
+    let denom = va - vb;
+    let t = if denom.abs() < 1e-12 { 0.5 } else { (va / denom).clamp(0.001, 0.999) };
+    Point::new(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))
+}
+
+/// Extracts closed sub-pixel contours via Marching Squares with inside on the right of each edge.
+fn marching_squares_loops(field: &[f64], w: usize, h: usize) -> Vec<Vec<Point>> {
+    let sample = |x: isize, y: isize| -> f64 {
+        if x < 0 || y < 0 || (x as usize) >= w || (y as usize) >= h {
+            -1.0
+        } else {
+            field[y as usize * w + x as usize]
+        }
+    };
+
+    let mut segs: Vec<(EdgeKey, EdgeKey, Point)> = Vec::new();
+    let mut adj: HashMap<EdgeKey, Vec<usize>> = HashMap::new();
+
+    for cy in -1..(h as isize) {
+        for cx in -1..(w as isize) {
+            let v0 = sample(cx, cy);
+            let v1 = sample(cx + 1, cy);
+            let v2 = sample(cx + 1, cy + 1);
+            let v3 = sample(cx, cy + 1);
+            let code = (usize::from(v0 >= 0.0) << 3)
+                | (usize::from(v1 >= 0.0) << 2)
+                | (usize::from(v2 >= 0.0) << 1)
+                | usize::from(v3 >= 0.0);
+            if code == 0 || code == 15 {
+                continue;
+            }
+            let (fx, fy) = (cx as f64 + 0.5, cy as f64 + 0.5);
+            let p0 = Point::new(fx, fy);
+            let p1 = Point::new(fx + 1.0, fy);
+            let p2 = Point::new(fx + 1.0, fy + 1.0);
+            let p3 = Point::new(fx, fy + 1.0);
+
+            let key = |e: u8| match e {
+                0 => EdgeKey { horiz: true, x: cx, y: cy },
+                1 => EdgeKey { horiz: false, x: cx + 1, y: cy },
+                2 => EdgeKey { horiz: true, x: cx, y: cy + 1 },
+                _ => EdgeKey { horiz: false, x: cx, y: cy },
+            };
+            let pt = |e: u8| match e {
+                0 => interp_edge(p0, p1, v0, v1),
+                1 => interp_edge(p1, p2, v1, v2),
+                2 => interp_edge(p3, p2, v3, v2),
+                _ => interp_edge(p0, p3, v0, v3),
+            };
+            let vc = 0.25 * (v0 + v1 + v2 + v3);
+            let pairs: &[(u8, u8)] = match code {
+                1 => &[(3, 2)],
+                2 => &[(2, 1)],
+                3 => &[(3, 1)],
+                4 => &[(1, 0)],
+                5 if vc >= 0.0 => &[(3, 0), (1, 2)],
+                5 => &[(3, 2), (1, 0)],
+                6 => &[(2, 0)],
+                7 => &[(3, 0)],
+                8 => &[(0, 3)],
+                9 => &[(0, 2)],
+                10 if vc >= 0.0 => &[(0, 1), (2, 3)],
+                10 => &[(0, 3), (2, 1)],
+                11 => &[(0, 1)],
+                12 => &[(1, 3)],
+                13 => &[(1, 2)],
+                14 => &[(2, 3)],
+                _ => &[],
+            };
+            for &(from_e, to_e) in pairs {
+                let fk = key(from_e);
+                let tk = key(to_e);
+                let idx = segs.len();
+                segs.push((fk, tk, pt(from_e)));
+                adj.entry(fk).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut used = vec![false; segs.len()];
+    let mut loops = Vec::new();
+    for start in 0..segs.len() {
+        if used[start] {
+            continue;
+        }
+        let first_key = segs[start].0;
+        let mut poly = Vec::new();
+        let mut cur = start;
+        loop {
+            used[cur] = true;
+            poly.push(segs[cur].2);
+            let next_key = segs[cur].1;
+            if next_key == first_key {
+                break;
+            }
+            let Some(next_idx) = adj.get(&next_key).and_then(|c| c.iter().copied().find(|&i| !used[i])) else {
+                break;
+            };
+            cur = next_idx;
+        }
+        if poly.len() >= 3 {
+            loops.push(poly);
+        }
+    }
+    loops
+}
+
+fn filter_outer_only(loops: &mut Vec<Vec<Point>>) {
+    let boxes: Vec<_> = loops.iter().map(|l| bbox(l)).collect();
+    let keep: Vec<bool> = (0..loops.len())
+        .map(|i| {
+            let probe = loops[i][0].midpoint(loops[i][1]);
+            !(0..loops.len()).any(|j| {
+                let b = boxes[j];
+                j != i && probe.x >= b.0 && probe.x <= b.2 && probe.y >= b.1 && probe.y <= b.3 && point_in_loop(probe, &loops[j])
+            })
+        })
+        .collect();
+    let mut it = keep.into_iter();
+    loops.retain(|_| it.next().unwrap_or(false));
+}
+
+/// Traces an RGBA image directly using sub-pixel grayscale/alpha Marching Squares.
+pub fn trace_rgba(rgba: &[u8], width: usize, height: usize, opts: &TraceOptions) -> Vec<BezPath> {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return Vec::new();
+    }
+    let field = signed_field_from_rgba(rgba, width, height, opts.threshold, opts.invert);
+    let mut loops = marching_squares_loops(&field, width, height);
+    loops.retain(|l| contour_area(l).abs() >= opts.min_area_px);
+    if opts.outer_only {
+        filter_outer_only(&mut loops);
+    }
+    loops.iter().map(|l| to_path(l, opts.smoothing, true)).collect()
 }
 
 /// Traces `mask` (`width × height`, row-major) into closed paths in pixel coordinates.
@@ -194,21 +396,9 @@ pub fn trace_mask(mask: &[bool], width: usize, height: usize, opts: &TraceOption
     let mut loops = boundary_loops(mask, width, height);
     loops.retain(|l| contour_area(l).abs() >= opts.min_area_px);
     if opts.outer_only {
-        let boxes: Vec<_> = loops.iter().map(|l| bbox(l)).collect();
-        let keep: Vec<bool> = (0..loops.len())
-            .map(|i| {
-                // Probe with the middle of the first edge, which no other loop can share.
-                let probe = loops[i][0].midpoint(loops[i][1]);
-                !(0..loops.len()).any(|j| {
-                    let b = boxes[j];
-                    j != i && probe.x >= b.0 && probe.x <= b.2 && probe.y >= b.1 && probe.y <= b.3 && point_in_loop(probe, &loops[j])
-                })
-            })
-            .collect();
-        let mut it = keep.into_iter();
-        loops.retain(|_| it.next().unwrap_or(false));
+        filter_outer_only(&mut loops);
     }
-    loops.iter().map(|l| to_path(l, opts.smoothing)).collect()
+    loops.iter().map(|l| to_path(l, opts.smoothing, false)).collect()
 }
 
 #[cfg(test)]
@@ -301,5 +491,49 @@ mod tests {
     fn empty_or_blank_input_gives_nothing() {
         assert!(trace_mask(&[], 0, 0, &TraceOptions::default()).is_empty());
         assert!(trace_mask(&[false; 16], 4, 4, &TraceOptions::default()).is_empty());
+        assert!(trace_rgba(&[], 0, 0, &TraceOptions::default()).is_empty());
+    }
+
+    fn rgba_from_gray(w: usize, h: usize, f: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let g = f(x, y);
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn trace_rgba_fits_smooth_antialiased_circle_without_faceting() {
+        // Anti-aliased disc: smooth ramp across radius 20 px on a 64x64 image.
+        let rgba = rgba_from_gray(64, 64, |x, y| {
+            let d = ((x as f64 - 32.0).hypot(y as f64 - 32.0) - 20.0).clamp(-1.0, 1.0);
+            (((d + 1.0) * 0.5) * 255.0).round() as u8
+        });
+        let paths = trace_rgba(&rgba, 64, 64, &TraceOptions { smoothing: 0.5, ..TraceOptions::default() });
+        assert_eq!(paths.len(), 1);
+        let cubics = paths[0].elements().iter().filter(|e| matches!(e, kurbo::PathEl::CurveTo(..))).count();
+        let lines = paths[0].elements().iter().filter(|e| matches!(e, kurbo::PathEl::LineTo(..))).count();
+        assert!(cubics >= 2 && lines == 0, "expected smooth cubic Beziers on circle, got cubics={cubics} lines={lines}");
+        let expected = std::f64::consts::PI * 400.0;
+        let area = signed_area(&paths);
+        assert!((area - expected).abs() / expected < 0.03, "area={area}, expected={expected}");
+    }
+
+    #[test]
+    fn trace_rgba_preserves_crisp_antialiased_rectangle_corners() {
+        // 40x30 rectangle with 1px anti-aliased edge on 64x64 background.
+        let rgba = rgba_from_gray(64, 64, |x, y| {
+            let dx = (12.0 - x as f64).max(x as f64 - 51.0).max(0.0);
+            let dy = (17.0 - y as f64).max(y as f64 - 46.0).max(0.0);
+            let d = dx.hypot(dy).clamp(0.0, 1.5);
+            ((d / 1.5) * 255.0).round() as u8
+        });
+        let paths = trace_rgba(&rgba, 64, 64, &TraceOptions { smoothing: 0.5, ..TraceOptions::default() });
+        assert_eq!(paths.len(), 1);
+        let lines = paths[0].elements().iter().filter(|e| matches!(e, kurbo::PathEl::LineTo(..))).count();
+        assert!(lines >= 3, "expected straight rectangle edges, got lines={lines} elements={:?}", paths[0].elements());
     }
 }

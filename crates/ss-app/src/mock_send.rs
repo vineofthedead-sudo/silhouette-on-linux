@@ -1,15 +1,17 @@
 //! V5 Material → Action → Send wizard wired to `ss_gpgl` job generation, Virtual Cutter
-//! simulation, Tool Path Preview, and `.gpgl` file export. Live USB hardware access remains
-//! disabled behind a safe mock toggle.
+//! simulation, Tool Path Preview, `.gpgl` file export, and live USB cutter probing/sending.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use egui::Ui;
-use ss_device::{FileTransport, JobEvent, JobHandle, RunOptions, VirtualCutter, VirtualHandle, spawn_cut_job};
+use ss_device::{
+    Cutter, FileTransport, JobEvent, JobHandle, ProtocolEra, RunOptions, UsbDeviceInfo, UsbTransport, VirtualCutter, VirtualHandle,
+    spawn_cut_job,
+};
 use ss_doc::{CutAction, Editor, Object, ObjectKind, Rgba};
 use ss_geom::{BezPath, Point, Vec2};
-use ss_gpgl::{EndAction, Job, JobSettings, JobStage, OffMedia, Registration, Tool, ToolSettings};
+use ss_gpgl::{DetectedTool, EndAction, Job, JobSettings, JobStage, OffMedia, Protocol, Registration, Tool, ToolSettings};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum SendStep {
@@ -44,6 +46,15 @@ enum OutputTarget {
     #[default]
     Virtual,
     File,
+    Usb,
+}
+
+#[derive(Debug, Clone)]
+struct UsbProbe {
+    firmware: Option<String>,
+    status: String,
+    tool1: Option<DetectedTool>,
+    tool2: Option<DetectedTool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,9 +136,12 @@ pub struct MockSendPanel {
     overcut: bool,
     groups: HashMap<(Mode, String), GroupSettings>,
     group_order: HashMap<Mode, Vec<String>>,
-    machines: [bool; 4],
     output_tool: usize,
     target: OutputTarget,
+    devices: Vec<UsbDeviceInfo>,
+    selected_usb: usize,
+    usb_probe: Option<UsbProbe>,
+    usb_error: Option<String>,
     use_registration: bool,
     auto_search: bool,
     show_preview: bool,
@@ -150,9 +164,12 @@ impl Default for MockSendPanel {
             overcut: true,
             groups: HashMap::new(),
             group_order: HashMap::new(),
-            machines: [true; 4],
             output_tool: 1,
             target: OutputTarget::Virtual,
+            devices: Vec::new(),
+            selected_usb: 0,
+            usb_probe: None,
+            usb_error: None,
             use_registration: true,
             auto_search: true,
             show_preview: false,
@@ -217,18 +234,31 @@ impl MockSendPanel {
         self.registration(editor).map_or(Vec2::ZERO, |r| Vec2::new(r.origin_mm.0, r.origin_mm.1))
     }
 
+    fn selected_usb_info(&self) -> Option<&UsbDeviceInfo> {
+        (self.target == OutputTarget::Usb).then(|| self.devices.get(self.selected_usb)).flatten()
+    }
+
+    fn protocol(&self) -> Protocol {
+        self.selected_usb_info()
+            .and_then(|info| info.model)
+            .map_or(Protocol::Classic, |m| m.gpgl_protocol())
+    }
+
     fn tool_settings(&self, action: CutAction, holder: usize) -> ToolSettings {
         let pen = action == CutAction::Sketch;
         let depth = ((self.condition.blade_depth * 10.0).round() as u32).clamp(1, 9);
+        let manual_blade_on_era3 = self.protocol() == Protocol::Era3
+            && holder == 1
+            && self.usb_probe.as_ref().and_then(|p| p.tool1.as_ref()) == Some(&DetectedTool::ManualBlade);
         ToolSettings {
             tool: if pen { Tool::Pen } else { Tool::Blade },
             force: self.condition.force.clamp(1, 33),
             speed: self.condition.speed.clamp(1, 10),
-            passes: self.condition.passes.max(1),
+            passes: self.condition.passes.clamp(1, 5),
             blade_offset: if pen { 0 } else { 18 },
             overcut_mm: if !pen && self.overcut { 0.2 } else { 0.0 },
             tool_holder: Some(u8::try_from(holder.clamp(1, 2)).unwrap_or(1)),
-            blade_depth: (!pen).then_some(depth),
+            blade_depth: (!pen && !manual_blade_on_era3).then_some(depth),
         }
     }
 
@@ -244,7 +274,7 @@ impl MockSendPanel {
             off_media: OffMedia::Error,
             perforation: None,
             registration: self.registration(editor),
-            protocol: ss_gpgl::Protocol::Classic,
+            protocol: self.protocol(),
         }
     }
 
@@ -342,6 +372,72 @@ impl MockSendPanel {
         }
     }
 
+    fn refresh_usb(&mut self) {
+        self.usb_probe = None;
+        self.usb_error = None;
+        match ss_device::enumerate() {
+            Ok(devs) => {
+                self.devices = devs;
+                if self.selected_usb >= self.devices.len() {
+                    self.selected_usb = 0;
+                }
+                if !self.devices.is_empty() {
+                    self.probe_usb();
+                }
+            }
+            Err(e) => {
+                self.devices.clear();
+                self.usb_error = Some(format!("USB scan failed: {e}"));
+            }
+        }
+    }
+
+    fn probe_usb(&mut self) {
+        self.usb_error = None;
+        let Some(info) = self.devices.get(self.selected_usb).cloned() else {
+            self.usb_probe = None;
+            return;
+        };
+        let transport = match UsbTransport::open(&info) {
+            Ok(t) => t,
+            Err(e) => {
+                self.usb_probe = None;
+                self.usb_error = Some(format!("Cannot open {}: {e}", info.name()));
+                return;
+            }
+        };
+        let mut cutter = Cutter::new(transport);
+        let era = info.model.map_or(ProtocolEra::Classic, |m| m.era);
+        let firmware = if era == ProtocolEra::Era3 {
+            cutter.wakeup().or_else(|_| cutter.firmware())
+        } else {
+            cutter.firmware()
+        };
+        let firmware = match firmware {
+            Ok(fw) => fw,
+            Err(e) => {
+                self.usb_probe = None;
+                self.usb_error = Some(format!("Firmware query failed: {e}"));
+                return;
+            }
+        };
+        let status_str = match cutter.status() {
+            Ok(s) => format!("{s:?}"),
+            Err(e) => format!("Error ({e})"),
+        };
+        let tool1 = if era == ProtocolEra::Era3 || info.model.is_some_and(|m| m.two_tools) {
+            cutter.query_tool(1).ok()
+        } else {
+            None
+        };
+        let tool2 = if info.model.is_some_and(|m| m.two_tools) {
+            cutter.query_tool(2).ok()
+        } else {
+            None
+        };
+        self.usb_probe = Some(UsbProbe { firmware, status: status_str, tool1, tool2 });
+    }
+
     fn send_job(&mut self, editor: &Editor, status: &mut String) {
         let job = match self.build_job(editor) {
             Ok(j) => j,
@@ -383,10 +479,30 @@ impl MockSendPanel {
                     }
                 }
             }
+            OutputTarget::Usb => {
+                let Some(info) = self.devices.get(self.selected_usb).cloned() else {
+                    *status = "No USB cutter selected — click Refresh USB first".into();
+                    return;
+                };
+                if let Some(m) = info.model
+                    && editor.doc.page.width_mm > m.width_mm + 0.5
+                {
+                    *status = format!("Page is wider than {} can cut ({:.0} mm)", m.name, m.width_mm);
+                    return;
+                }
+                match UsbTransport::open(&info) {
+                    Ok(t) => spawn_cut_job(t, job, RunOptions::default()),
+                    Err(e) => {
+                        *status = format!("Cannot open {}: {e}", info.name());
+                        return;
+                    }
+                }
+            }
         };
         *status = match self.target {
             OutputTarget::Virtual => "Running job on Virtual Cutter…".into(),
             OutputTarget::File => "Writing .gpgl job file…".into(),
+            OutputTarget::Usb => "Sending job to USB cutter…".into(),
         };
         self.running = Some(Running { handle, virtual_cutter, origin, progress: 0.0, state: "Starting…".into() });
     }
@@ -660,7 +776,7 @@ impl MockSendPanel {
 
         let mut speed = self.condition.speed;
         let mut thickness = self.condition.force;
-        let mut double_pass = self.condition.passes == 2;
+        let mut passes = self.condition.passes.clamp(1, 5);
         let mut overcut = self.overcut;
         let mut blade_depth = self.condition.blade_depth;
         let mut changed = false;
@@ -674,7 +790,10 @@ impl MockSendPanel {
                     ui.label("Thickness").on_hover_text("V5 Thickness corresponds to cutter force (1–33)");
                     changed |= ui.add(egui::DragValue::new(&mut thickness).range(2..=33)).changed();
                 });
-                changed |= ui.checkbox(&mut double_pass, "Double Pass").changed();
+                ui.horizontal(|ui| {
+                    ui.label("Passes");
+                    changed |= ui.add(egui::DragValue::new(&mut passes).range(1..=5)).changed();
+                });
                 changed |= ui.checkbox(&mut overcut, "Line Segment Overcut △").changed();
             });
             ui.vertical(|ui| {
@@ -687,7 +806,7 @@ impl MockSendPanel {
         if changed {
             self.condition.speed = speed;
             self.condition.force = thickness;
-            self.condition.passes = if double_pass { 2 } else { 1 };
+            self.condition.passes = passes;
             self.condition.blade_depth = blade_depth;
             self.overcut = overcut;
             self.edited = true;
@@ -731,21 +850,61 @@ impl MockSendPanel {
         ui.heading("Send to:");
         ui.radio_value(&mut self.target, OutputTarget::Virtual, "Virtual Cutter (simulate)");
         ui.radio_value(&mut self.target, OutputTarget::File, "Export .gpgl File…");
-        ui.add_enabled(false, egui::RadioButton::new(false, "USB Cutter (disabled — hardware untested)"))
-            .on_hover_text("Live USB device scanning and cutting remain disabled until physical hardware testing");
+        ui.radio_value(&mut self.target, OutputTarget::Usb, "USB Cutter");
 
-        ui.collapsing("Simulated Machines (Mock)", |ui| {
-            for (enabled, name) in self.machines.iter_mut().zip(["CAMEO 2 - A", "CAMEO 2 - B", "CAMEO 2 - C", "CAMEO 2 - D"]) {
-                ui.checkbox(enabled, name);
+        if self.target == OutputTarget::Usb {
+            ui.horizontal(|ui| {
+                if ui.button("Refresh USB").clicked() {
+                    self.refresh_usb();
+                }
+                if !self.devices.is_empty() && ui.button("Probe").clicked() {
+                    self.probe_usb();
+                }
+            });
+            if self.devices.is_empty() {
+                ui.weak("No USB cutters scanned — plug in a cutter and click Refresh USB.");
+            } else {
+                let current_label = self
+                    .devices
+                    .get(self.selected_usb)
+                    .map_or_else(|| "Select cutter…".into(), |d| format!("{} ({:04x}:{:04x})", d.name(), d.vendor_id, d.product_id));
+                let mut changed_dev = false;
+                egui::ComboBox::from_id_salt("usb-device-select")
+                    .selected_text(current_label)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for (i, d) in self.devices.iter().enumerate() {
+                            let label = format!("{i}: {} ({:04x}:{:04x})", d.name(), d.vendor_id, d.product_id);
+                            changed_dev |= ui.selectable_value(&mut self.selected_usb, i, label).changed();
+                        }
+                    });
+                if changed_dev {
+                    self.probe_usb();
+                }
             }
-        });
+            if let Some(err) = &self.usb_error {
+                ui.colored_label(egui::Color32::from_rgb(235, 100, 100), err);
+            }
+            if let Some(p) = &self.usb_probe {
+                let fw = p.firmware.as_deref().unwrap_or("<unknown>");
+                ui.weak(format!("Firmware: {fw}  |  Status: {}", p.status));
+                if let Some(t1) = &p.tool1 {
+                    ui.weak(format!("Carriage 1: {t1:?}"));
+                }
+                if let Some(t2) = &p.tool2 {
+                    ui.weak(format!("Carriage 2: {t2:?}"));
+                }
+            }
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
                 ui.label(self.material_name().to_owned());
-                ui.weak(format!("Speed       {}", self.condition.speed));
-                ui.weak(format!("Thickness   {}", self.condition.force));
-                ui.weak(format!("Double Pass {}", if self.condition.passes == 2 { "On" } else { "Off" }));
+                ui.weak(format!("Force {}  |  Speed {}", self.condition.force, self.condition.speed));
+                ui.weak(format!(
+                    "Passes {}  |  Depth {:.1} mm",
+                    self.condition.passes, self.condition.blade_depth
+                ));
             });
             ui.vertical(|ui| {
                 ui.radio_value(&mut self.output_tool, 1, "Blade / Tool 1");
@@ -760,12 +919,35 @@ impl MockSendPanel {
             self.refresh_preview(editor, status);
         }
 
+        if self.target == OutputTarget::Usb {
+            let dev_name = self
+                .devices
+                .get(self.selected_usb)
+                .map_or_else(|| "No USB cutter selected".to_owned(), |d| d.name().to_owned());
+            let tool_note = self
+                .usb_probe
+                .as_ref()
+                .and_then(|p| p.tool1.as_ref())
+                .map_or_else(|| "Unprobed".to_owned(), |t| format!("{t:?}"));
+            let proto = self.protocol();
+            ui.group(|ui| {
+                ui.strong("Pre-Send Summary");
+                ui.small(format!("Target: {dev_name} ({proto:?})"));
+                ui.small(format!(
+                    "Force: {}  |  Speed: {}  |  Passes: {}  |  Tool 1: {tool_note}",
+                    self.condition.force, self.condition.speed, self.condition.passes
+                ));
+            });
+        }
+
         let width = ui.available_width();
+        let can_send = self.target != OutputTarget::Usb || self.devices.get(self.selected_usb).is_some();
         let label = match self.target {
             OutputTarget::Virtual => "Run Virtual Cutter",
             OutputTarget::File => "Export .gpgl File…",
+            OutputTarget::Usb => "Send to USB Cutter",
         };
-        if ui.add_sized([width, 32.0], egui::Button::new(label)).clicked() {
+        if ui.add_enabled(can_send, egui::Button::new(label).min_size(egui::vec2(width, 32.0))).clicked() {
             self.send_job(editor, status);
         }
     }
@@ -870,5 +1052,34 @@ mod tests {
         assert_eq!(sim.tool_holder, Some(2));
         assert_eq!(sim.blade_depth, Some(3));
         assert_eq!(sim.homes, 2);
+    }
+
+    #[test]
+    fn usb_era3_protocol_and_manual_blade_depth_gating_without_hardware() {
+        let mut panel = MockSendPanel::default();
+        assert!(panel.devices.is_empty());
+        assert_eq!(panel.protocol(), Protocol::Classic);
+
+        let cameo4 = ss_device::find_model(0x0b4d, 0x1137).expect("Cameo 4 in model table");
+        panel.devices.push(UsbDeviceInfo {
+            bus: 1,
+            address: 2,
+            vendor_id: 0x0b4d,
+            product_id: 0x1137,
+            model: Some(cameo4),
+        });
+        panel.target = OutputTarget::Usb;
+        assert_eq!(panel.protocol(), Protocol::Era3);
+
+        panel.usb_probe = Some(UsbProbe {
+            firmware: Some("CAMEO 4 V1.20".into()),
+            status: "Ready".into(),
+            tool1: Some(DetectedTool::ManualBlade),
+            tool2: Some(DetectedTool::Empty),
+        });
+        assert_eq!(panel.tool_settings(CutAction::Cut, 1).blade_depth, None);
+
+        panel.usb_probe.as_mut().unwrap().tool1 = Some(DetectedTool::AutoBlade);
+        assert_eq!(panel.tool_settings(CutAction::Cut, 1).blade_depth, Some(3));
     }
 }

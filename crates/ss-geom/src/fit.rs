@@ -22,6 +22,25 @@ impl Default for FitOptions {
 
 /// Fits a contour (closed) or polyline (open) and returns a path of lines and cubics.
 pub fn fit_contour(points: &[Point], closed: bool, opts: &FitOptions) -> BezPath {
+    fit_contour_with(points, closed, opts, |pts, i| {
+        if !closed && (i == 0 || i == pts.len() - 1) {
+            return true;
+        }
+        let n = pts.len();
+        let a = pts[(i + n - 1) % n];
+        let b = pts[i];
+        let c = pts[(i + 1) % n];
+        turn_angle(b - a, c - b) > opts.corner_angle
+    })
+}
+
+/// Fits a contour using a caller-supplied corner predicate on the deduplicated point slice.
+pub fn fit_contour_with(
+    points: &[Point],
+    closed: bool,
+    opts: &FitOptions,
+    is_corner: impl Fn(&[Point], usize) -> bool,
+) -> BezPath {
     let mut pts: Vec<Point> = Vec::with_capacity(points.len());
     for &p in points {
         if pts.last().is_none_or(|q: &Point| q.distance_squared(p) > 1e-12) {
@@ -36,17 +55,7 @@ pub fn fit_contour(points: &[Point], closed: bool, opts: &FitOptions) -> BezPath
         return path;
     }
     let n = pts.len();
-    let corners: Vec<usize> = (0..n)
-        .filter(|&i| {
-            if !closed && (i == 0 || i == n - 1) {
-                return true;
-            }
-            let a = pts[(i + n - 1) % n];
-            let b = pts[i];
-            let c = pts[(i + 1) % n];
-            turn_angle(b - a, c - b) > opts.corner_angle
-        })
-        .collect();
+    let corners: Vec<usize> = (0..n).filter(|&i| is_corner(&pts, i)).collect();
 
     // Runs between consecutive corners; for a closed contour without corners, one smooth loop.
     let mut runs: Vec<Vec<Point>> = Vec::new();
@@ -98,7 +107,7 @@ pub fn fit_contour(points: &[Point], closed: bool, opts: &FitOptions) -> BezPath
     path
 }
 
-fn turn_angle(u: Vec2, v: Vec2) -> f64 {
+pub(crate) fn turn_angle(u: Vec2, v: Vec2) -> f64 {
     let (lu, lv) = (u.hypot(), v.hypot());
     if lu < 1e-12 || lv < 1e-12 {
         return 0.0;

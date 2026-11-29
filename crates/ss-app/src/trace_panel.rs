@@ -4,7 +4,7 @@
 use egui::Ui;
 use ss_doc::{Editor, LayerId, ObjectId, ObjectKind};
 use ss_geom::flatten::flatten;
-use ss_geom::trace::{TraceOptions, mask_from_rgba, trace_mask};
+use ss_geom::trace::{TraceOptions, trace_rgba};
 use ss_geom::{BezPath, ops};
 
 use crate::canvas::Canvas;
@@ -54,8 +54,7 @@ impl TracePanel {
 
     fn trace(&self, outer_only: bool) -> Vec<BezPath> {
         let Some(r) = &self.raster else { return Vec::new() };
-        let mask = mask_from_rgba(&r.rgba, r.width as usize, r.height as usize, self.opts.threshold, self.opts.invert);
-        trace_mask(&mask, r.width as usize, r.height as usize, &TraceOptions { outer_only, ..self.opts })
+        trace_rgba(&r.rgba, r.width as usize, r.height as usize, &TraceOptions { outer_only, ..self.opts })
     }
 
     /// The selected image, if exactly one placed image is selected.
