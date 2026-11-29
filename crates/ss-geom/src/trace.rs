@@ -181,7 +181,7 @@ fn to_path(loop_pts: &[Point], smoothing: f64) -> BezPath {
         p.close_path();
         return p;
     }
-    let opts = FitOptions { max_error: 0.3 + 0.8 * s, corner_angle: 0.5 + 0.9 * s, line_tolerance: 0.1 + 0.3 * s };
+    let opts = FitOptions { max_error: 0.3 + 0.8 * s, corner_angle: 0.35 + 0.35 * s, line_tolerance: 0.1 + 0.3 * s };
     fit_contour(&pts, true, &opts)
 }
 

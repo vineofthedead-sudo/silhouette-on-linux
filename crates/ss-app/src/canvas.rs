@@ -979,7 +979,7 @@ impl Canvas {
                     let ratio = |c: f64, s: f64, a: f64| if (s - a).abs() < 1e-9 { 1.0 } else { (c - a) / (s - a) };
                     let mut sx = if sx_on { ratio(cur.x, start.x, anchor.x) } else { 1.0 };
                     let mut sy = if sy_on { ratio(cur.y, start.y, anchor.y) } else { 1.0 };
-                    if mods.shift && sx_on && sy_on {
+                    if !mods.shift && sx_on && sy_on {
                         let s = sx.abs().max(sy.abs());
                         sx = s.copysign(sx);
                         sy = s.copysign(sy);
