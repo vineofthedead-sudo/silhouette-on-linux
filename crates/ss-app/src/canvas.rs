@@ -159,6 +159,9 @@ pub struct Canvas {
     /// Pending Magic Wand click: `(pos_mm, shift_add, alt_subtract)`.
     pub wand_click: Option<(Point, bool, bool)>,
     wand_overlay: Option<(ObjectId, egui::TextureHandle)>,
+    /// Active interactive Crop Image target (draggable edge/corner handles).
+    pub crop_image: Option<ObjectId>,
+    crop_drag: Option<(usize, ss_doc::Document)>,
 }
 
 impl Default for Canvas {
@@ -186,6 +189,8 @@ impl Default for Canvas {
             trace_preview: Vec::new(),
             wand_click: None,
             wand_overlay: None,
+            crop_image: None,
+            crop_drag: None,
         }
     }
 }
@@ -206,7 +211,10 @@ fn content_key(o: &Object, h: &mut DefaultHasher) {
                 content_key(c, h);
             }
         }
-        ObjectKind::Image(img) => img.rect.map(f64::to_bits).hash(h),
+        ObjectKind::Image(img) => {
+            img.rect.map(f64::to_bits).hash(h);
+            img.crop_rect.map(|c| c.map(f64::to_bits)).hash(h);
+        }
     }
 }
 
@@ -252,7 +260,18 @@ fn bytes_key(b: &[u8], w: u32, h_px: u32) -> u64 {
 }
 
 fn image_key(img: &ImageData) -> u64 {
-    bytes_key(&img.encoded, img.width_px, img.height_px)
+    let mut h = DefaultHasher::new();
+    bytes_key(&img.encoded, img.width_px, img.height_px).hash(&mut h);
+    if let Some(mask) = &img.consumed_mask {
+        mask.len().hash(&mut h);
+        let consumed = mask.iter().filter(|&&v| v >= 128).count();
+        consumed.hash(&mut h);
+        let step = (mask.len() / 256).max(1);
+        for &b in mask.iter().step_by(step) {
+            b.hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 fn decode_bytes(encoded: &[u8]) -> Option<egui::ColorImage> {
@@ -265,7 +284,16 @@ fn decode_bytes(encoded: &[u8]) -> Option<egui::ColorImage> {
 }
 
 fn decode_image(img: &ImageData) -> Option<egui::ColorImage> {
-    decode_bytes(&img.encoded)
+    let mut decoded = image::load_from_memory(&img.encoded).ok()?;
+    if decoded.width() > MAX_TEXTURE_SIDE || decoded.height() > MAX_TEXTURE_SIDE {
+        decoded = decoded.thumbnail(MAX_TEXTURE_SIDE, MAX_TEXTURE_SIDE);
+    }
+    let mut rgba = decoded.to_rgba8();
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    if let Some(mask) = &img.consumed_mask {
+        ss_geom::trace::apply_consumed_mask_to_rgba(rgba.as_mut(), w, h, mask, img.width_px as usize, img.height_px as usize);
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw()))
 }
 
 /// The three registration marks as axis-aligned filled rectangles (page mm).
@@ -550,21 +578,26 @@ impl Canvas {
         self.wand_overlay = None;
     }
 
-    fn textured_quad(&self, origin: Pos2, tex_id: egui::TextureId, r: Rect, m: Affine) -> Shape {
+    fn textured_quad_uv(&self, origin: Pos2, tex_id: egui::TextureId, r: Rect, uv: [f64; 4], m: Affine, tint: Color32) -> Shape {
         let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| self.view.to_screen(origin, m * Point::new(x, y)));
-        let uvs = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
+        let [u0, v0, u1, v1] = [uv[0] as f32, uv[1] as f32, uv[2] as f32, uv[3] as f32];
+        let uvs = [pos2(u0, v0), pos2(u1, v0), pos2(u1, v1), pos2(u0, v1)];
         let mut mesh = egui::Mesh::with_texture(tex_id);
-        for (pos, uv) in corners.into_iter().zip(uvs) {
-            mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: Color32::WHITE });
+        for (pos, uv_pt) in corners.into_iter().zip(uvs) {
+            mesh.vertices.push(egui::epaint::Vertex { pos, uv: uv_pt, color: tint });
         }
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         Shape::mesh(mesh)
     }
 
+    fn textured_quad(&self, origin: Pos2, tex_id: egui::TextureId, r: Rect, m: Affine) -> Shape {
+        self.textured_quad_uv(origin, tex_id, r, [0.0, 0.0, 1.0, 1.0], m, Color32::WHITE)
+    }
+
     fn image_shape(&self, origin: Pos2, img: &ImageData, m: Affine) -> Option<Shape> {
         let tex = self.textures.get(&image_key(img))?.as_ref()?;
-        Some(self.textured_quad(origin, tex.id(), img.placement(), m))
+        Some(self.textured_quad_uv(origin, tex.id(), img.visible_placement(), img.crop_uv(), m, Color32::WHITE))
     }
 
     /// Topmost visible, unlocked object under `p`.
@@ -660,15 +693,27 @@ impl Canvas {
         if !typing {
             let (esc, enter) = ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
             if esc {
-                if matches!(self.drag, Drag::None) && self.points.is_empty() {
+                if self.crop_image.is_some() {
+                    if let Some((_, before)) = self.crop_drag.take() {
+                        editor.doc = before;
+                    }
+                    self.crop_image = None;
+                } else if matches!(self.drag, Drag::None) && self.points.is_empty() {
                     editor.selection.clear();
                 }
                 self.abort_node_drag(editor);
                 self.cancel_interaction();
                 tool_state.cancel();
             }
-            if enter && tool == Tool::Polyline {
-                self.finish_polyline(editor, layer, false);
+            if enter {
+                if self.crop_image.take().is_some() {
+                    if let Some((_, before)) = self.crop_drag.take() {
+                        editor.commit_edit("Crop Image", before);
+                    }
+                    *status = "Image crop applied".into();
+                } else if tool == Tool::Polyline {
+                    self.finish_polyline(editor, layer, false);
+                }
             }
         }
 
@@ -711,6 +756,57 @@ impl Canvas {
                 }
             }
 
+            if let Some(cid) = self.crop_image {
+                if let Some((full_rect, vis_rect, transform, cur_uv)) = editor.doc.find(cid).and_then(|o| match &o.kind {
+                    ObjectKind::Image(img) => Some((img.placement(), img.visible_placement(), o.transform, img.crop_uv())),
+                    _ => None,
+                }) {
+                    if resp.drag_started_by(PointerButton::Primary)
+                        && let Some(ps) = press
+                    {
+                        let hit = HANDLES.iter().enumerate().find_map(|(i, &(fx, fy))| {
+                            let p = self.view.to_screen(origin, transform * Point::new(vis_rect.x0 + vis_rect.width() * fx, vis_rect.y0 + vis_rect.height() * fy));
+                            (p.distance(ps) <= PICK_PX as f32 + 2.0).then_some(i)
+                        });
+                        if let Some(idx) = hit {
+                            self.crop_drag = Some((idx, editor.doc.clone()));
+                        }
+                    }
+                    if resp.dragged_by(PointerButton::Primary)
+                        && let Some((idx, _)) = &self.crop_drag
+                        && let Some(pd) = pointer_doc
+                        && transform.determinant().abs() > 1e-12
+                        && full_rect.width() > 0.0
+                        && full_rect.height() > 0.0
+                    {
+                        let local = transform.inverse() * pd;
+                        let u = ((local.x - full_rect.x0) / full_rect.width()).clamp(0.0, 1.0);
+                        let v_coord = ((local.y - full_rect.y0) / full_rect.height()).clamp(0.0, 1.0);
+                        let (fx, fy) = HANDLES[*idx];
+                        let [mut u0, mut v0, mut u1, mut v1] = cur_uv;
+                        if fx == 0.0 {
+                            u0 = u.min(u1 - 0.02);
+                        } else if fx == 1.0 {
+                            u1 = u.max(u0 + 0.02);
+                        }
+                        if fy == 0.0 {
+                            v0 = v_coord.min(v1 - 0.02);
+                        } else if fy == 1.0 {
+                            v1 = v_coord.max(v0 + 0.02);
+                        }
+                        editor.set_image_crop_live(cid, Some([u0, v0, u1, v1]));
+                    }
+                    if resp.drag_stopped_by(PointerButton::Primary)
+                        && let Some((_, before)) = self.crop_drag.take()
+                    {
+                        editor.commit_edit("Crop Image", before);
+                        *status = "Cropped image".into();
+                    }
+                } else {
+                    self.crop_image = None;
+                    self.crop_drag = None;
+                }
+            } else {
             match tool {
                 Tool::Select => self.select_tool(&resp, editor, origin, mods, press, press_doc, pointer_doc, settings, status),
                 Tool::EditPoints => self.edit_points_tool(&resp, editor, press_doc, pointer_doc, actions, status),
@@ -735,6 +831,7 @@ impl Canvas {
                         self.wand_click = Some((p, mods.shift, mods.alt));
                     }
                 }
+            }
             }
         }
 
@@ -1499,7 +1596,32 @@ impl Canvas {
             && let Some(obj) = editor.doc.find(*wid)
             && let ObjectKind::Image(img) = &obj.kind
         {
-            painter.add(self.textured_quad(origin, tex.id(), img.placement(), obj.transform));
+            painter.add(self.textured_quad(origin, tex.id(), img.visible_placement(), obj.transform));
+        }
+        if let Some(cid) = self.crop_image
+            && let Some(obj) = editor.doc.find(cid)
+            && let ObjectKind::Image(img) = &obj.kind
+        {
+            if let Some(Some(tex)) = self.textures.get(&image_key(img)) {
+                painter.add(self.textured_quad_uv(
+                    origin,
+                    tex.id(),
+                    img.placement(),
+                    [0.0, 0.0, 1.0, 1.0],
+                    obj.transform,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 70),
+                ));
+            }
+            let vr = img.visible_placement();
+            let corners = [(vr.x0, vr.y0), (vr.x1, vr.y0), (vr.x1, vr.y1), (vr.x0, vr.y1), (vr.x0, vr.y0)]
+                .map(|(x, y)| v.to_screen(origin, obj.transform * Point::new(x, y)));
+            painter.extend(Shape::dashed_line(&corners, Stroke::new(2.0, Color32::from_rgb(0xff, 0xb0, 0x20)), 6.0, 4.0));
+            for (fx, fy) in HANDLES {
+                let p = v.to_screen(origin, obj.transform * Point::new(vr.x0 + vr.width() * fx, vr.y0 + vr.height() * fy));
+                let hr = egui::Rect::from_center_size(p, vec2(9.0, 9.0));
+                painter.rect_filled(hr, 1.0, Color32::from_rgb(0xff, 0xb0, 0x20));
+                painter.rect_stroke(hr, 1.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+            }
         }
         let wand_ants = self.wand_overlay.is_some();
         for line in &self.trace_preview {

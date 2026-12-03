@@ -169,14 +169,15 @@ impl Editor {
         self.rewrite_unlocked("Eraser", region, &mut |p, f| tools::erase(p, f, &brush, tol))
     }
 
-    /// Maps pixel coordinates of a `raster.0 × raster.1` bitmap of image `source` to page mm.
+    /// Maps pixel coordinates of a `raster.0 × raster.1` bitmap of image `source`'s visible
+    /// (cropped) region to page mm.
     pub fn trace_transform(&self, source: ObjectId, raster: (u32, u32)) -> Option<Affine> {
         let obj = self.doc.find(source)?;
         let ObjectKind::Image(img) = &obj.kind else { return None };
         if raster.0 == 0 || raster.1 == 0 {
             return None;
         }
-        let r = img.placement();
+        let r = img.visible_placement();
         let to_local = Affine::new([r.width() / f64::from(raster.0), 0.0, 0.0, r.height() / f64::from(raster.1), r.x0, r.y0]);
         Some(obj.transform * to_local)
     }
@@ -218,7 +219,7 @@ impl Editor {
             return Err(EditError::EmptyResult);
         }
         let src_rect = match self.doc.find(source).map(|o| &o.kind) {
-            Some(ObjectKind::Image(img)) => img.placement(),
+            Some(ObjectKind::Image(img)) => img.visible_placement(),
             _ => return Err(EditError::NotApplicable("Trace & Detach needs a placed image")),
         };
         let sx = src_rect.width() / f64::from(raster.0);
@@ -242,6 +243,133 @@ impl Editor {
             d.objects.push(o);
             *sel = vec![source, id];
             Ok(id)
+        })
+    }
+
+    /// Extracts traced contours (`paths_px`, in `raster` coordinates of the visible cropped region)
+    /// onto a brand-new named layer styled with `color`, and punches `extracted_mask` (optionally
+    /// dilated by `dilate_px`) into `source`'s non-destructive `consumed_mask` as one undo step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_to_layer(
+        &mut self,
+        source: ObjectId,
+        paths_px: &[BezPath],
+        raster: (u32, u32),
+        extracted_mask: &[bool],
+        dilate_px: usize,
+        layer_name: &str,
+        color: Rgba,
+    ) -> Result<(LayerId, ObjectId), EditError> {
+        let m = self.trace_transform(source, raster).ok_or(EditError::NotApplicable("Extract needs a placed image"))?;
+        if paths_px.is_empty() || raster.0 == 0 || raster.1 == 0 {
+            return Err(EditError::EmptyResult);
+        }
+        let (rw, rh) = (raster.0 as usize, raster.1 as usize);
+        if extracted_mask.len() < rw * rh {
+            return Err(EditError::Invalid("extracted mask size mismatch"));
+        }
+        let punch = if dilate_px > 0 {
+            ss_geom::trace::dilate_mask(extracted_mask, rw, rh, dilate_px)
+        } else {
+            extracted_mask.to_vec()
+        };
+        let path = ops::transformed(&ops::combine(paths_px), m);
+        let label = layer_name.to_string();
+        self.apply(layer_name, |d, sel| {
+            let new_layer = Layer::new(label.clone());
+            let layer_id = new_layer.id;
+            d.layers.push(new_layer);
+
+            let mut obj = Object::path(label, layer_id, path);
+            obj.style.stroke = color;
+            obj.style.fill = Some(Rgba { r: color.r, g: color.g, b: color.b, a: 96 });
+            let path_id = obj.id;
+            d.objects.push(obj);
+
+            if let Some(ObjectKind::Image(img)) = d.find_mut(source).map(|o| &mut o.kind) {
+                let (iw, ih) = (img.width_px as usize, img.height_px as usize);
+                if iw > 0 && ih > 0 {
+                    let [u0, v0, u1, v1] = img.crop_uv();
+                    let mask = img.consumed_mask.get_or_insert_with(|| vec![0u8; iw * ih]);
+                    if mask.len() != iw * ih {
+                        mask.resize(iw * ih, 0);
+                    }
+                    let ix0 = ((u0 * iw as f64).floor() as usize).min(iw - 1);
+                    let iy0 = ((v0 * ih as f64).floor() as usize).min(ih - 1);
+                    let ix1 = ((u1 * iw as f64).ceil() as usize).clamp(ix0 + 1, iw);
+                    let iy1 = ((v1 * ih as f64).ceil() as usize).clamp(iy0 + 1, ih);
+                    let cw = ix1 - ix0;
+                    let ch = iy1 - iy0;
+                    for iy in iy0..iy1 {
+                        let ry = ((iy - iy0) * rh / ch).min(rh - 1);
+                        let rrow = ry * rw;
+                        let irow = iy * iw;
+                        for ix in ix0..ix1 {
+                            let rx = ((ix - ix0) * rw / cw).min(rw - 1);
+                            if punch[rrow + rx] {
+                                mask[irow + ix] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+            // Keep the source image selected so iterative color extraction can continue immediately.
+            *sel = vec![source];
+            Ok((layer_id, path_id))
+        })
+    }
+
+    /// Clears the non-destructive `consumed_mask` on `source`, restoring all extracted pixels.
+    pub fn reset_image_consumed_mask(&mut self, source: ObjectId) -> Result<(), EditError> {
+        let has_mask = matches!(
+            self.doc.find(source).map(|o| &o.kind),
+            Some(ObjectKind::Image(img)) if img.consumed_mask.is_some()
+        );
+        if !has_mask {
+            return Err(EditError::NotApplicable("Image has no extracted mask to reset"));
+        }
+        self.apply("Reset Extracted Mask", |d, _| {
+            if let Some(ObjectKind::Image(img)) = d.find_mut(source).map(|o| &mut o.kind) {
+                img.consumed_mask = None;
+            }
+            Ok(())
+        })
+    }
+
+    /// Updates `crop_rect` on `source` without recording history (pair with [`Editor::commit_edit`]).
+    pub fn set_image_crop_live(&mut self, source: ObjectId, crop_rect: Option<[f64; 4]>) -> bool {
+        let clamped = crop_rect.map(|[u0, v0, u1, v1]| {
+            let u0 = u0.clamp(0.0, 0.99);
+            let v0 = v0.clamp(0.0, 0.99);
+            let u1 = u1.clamp(u0 + 0.01, 1.0);
+            let v1 = v1.clamp(v0 + 0.01, 1.0);
+            [u0, v0, u1, v1]
+        });
+        match self.doc.find_mut(source).map(|o| &mut o.kind) {
+            Some(ObjectKind::Image(img)) => {
+                img.crop_rect = clamped;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets or resets `crop_rect` on `source` as one undoable edit.
+    pub fn set_image_crop(&mut self, source: ObjectId, crop_rect: Option<[f64; 4]>) -> Result<(), EditError> {
+        if !matches!(self.doc.find(source).map(|o| &o.kind), Some(ObjectKind::Image(_))) {
+            return Err(EditError::NotApplicable("Crop needs a placed image"));
+        }
+        self.apply("Crop Image", |d, _| {
+            if let Some(ObjectKind::Image(img)) = d.find_mut(source).map(|o| &mut o.kind) {
+                img.crop_rect = crop_rect.map(|[u0, v0, u1, v1]| {
+                    let u0 = u0.clamp(0.0, 0.99);
+                    let v0 = v0.clamp(0.0, 0.99);
+                    let u1 = u1.clamp(u0 + 0.01, 1.0);
+                    let v1 = v1.clamp(v0 + 0.01, 1.0);
+                    [u0, v0, u1, v1]
+                });
+            }
+            Ok(())
         })
     }
 
@@ -531,7 +659,14 @@ mod tests {
     fn trace_is_placed_over_the_image_in_page_coordinates() {
         let mut ed = Editor::new(Document::default());
         let layer = ed.doc.default_layer();
-        let img = ImageData { encoded: SharedBytes::default(), width_px: 10, height_px: 10, rect: [0.0, 0.0, 50.0, 50.0] };
+        let img = ImageData {
+            encoded: SharedBytes::default(),
+            width_px: 10,
+            height_px: 10,
+            rect: [0.0, 0.0, 50.0, 50.0],
+            consumed_mask: None,
+            crop_rect: None,
+        };
         let mut o = Object::image("Picture", layer, img);
         o.transform = Affine::translate((20.0, 30.0));
         let src = o.id;
@@ -547,6 +682,83 @@ mod tests {
         assert_eq!(ed.selection, vec![id]);
         assert_eq!(ed.undo().as_deref(), Some("Trace"));
         assert!(ed.add_trace(id, layer, &[], (10, 10), "Trace").is_err());
+    }
+
+    #[test]
+    fn iterative_extract_to_layer_and_image_crop_are_undoable() {
+        let mut ed = Editor::new(Document::default());
+        let base_layer = ed.doc.default_layer();
+        let img = ImageData {
+            encoded: SharedBytes::default(),
+            width_px: 10,
+            height_px: 10,
+            rect: [0.0, 0.0, 100.0, 100.0],
+            consumed_mask: None,
+            crop_rect: None,
+        };
+        let o = Object::image("Catalog", base_layer, img);
+        let src = o.id;
+        ed.doc.objects.push(o);
+
+        // Crop out 10% border on all sides -> visible rect is [10..90, 10..90].
+        ed.set_image_crop(src, Some([0.1, 0.1, 0.9, 0.9])).unwrap();
+        let b = ed.doc.find(src).unwrap().bounds().unwrap();
+        assert!((b.x0 - 10.0).abs() < 1e-6 && (b.x1 - 90.0).abs() < 1e-6);
+
+        // Extract Color A (top-left quadrant of cropped 8x8 raster).
+        let mut mask_a = vec![false; 64];
+        for y in 0..4 {
+            for x in 0..4 {
+                mask_a[y * 8 + x] = true;
+            }
+        }
+        let sq_a = Rect::new(0.0, 0.0, 4.0, 4.0).to_path(0.0);
+        let (layer_a, path_a) = ed
+            .extract_to_layer(src, &[sq_a], (8, 8), &mask_a, 0, "Layer — Orange #F26522", Rgba::rgb(0xF2, 0x65, 0x22))
+            .unwrap();
+        assert_eq!(ed.doc.layers.len(), 2);
+        assert_eq!(ed.doc.find(path_a).unwrap().layer, layer_a);
+        assert_eq!(ed.doc.find(path_a).unwrap().style.stroke, Rgba::rgb(0xF2, 0x65, 0x22));
+        let consumed_a = match &ed.doc.find(src).unwrap().kind {
+            ObjectKind::Image(i) => i.consumed_mask.as_ref().unwrap().iter().filter(|&&v| v == 255).count(),
+            _ => unreachable!(),
+        };
+        assert!(consumed_a > 0);
+
+        // Extract Color B (bottom-right quadrant of remaining image).
+        let mut mask_b = vec![false; 64];
+        for y in 4..8 {
+            for x in 4..8 {
+                mask_b[y * 8 + x] = true;
+            }
+        }
+        let sq_b = Rect::new(4.0, 4.0, 8.0, 8.0).to_path(0.0);
+        let (layer_b, path_b) = ed
+            .extract_to_layer(src, &[sq_b], (8, 8), &mask_b, 0, "Layer — Green #22A044", Rgba::rgb(0x22, 0xA0, 0x44))
+            .unwrap();
+        assert_eq!(ed.doc.layers.len(), 3);
+        assert_eq!(ed.doc.find(path_b).unwrap().layer, layer_b);
+        let consumed_ab = match &ed.doc.find(src).unwrap().kind {
+            ObjectKind::Image(i) => i.consumed_mask.as_ref().unwrap().iter().filter(|&&v| v == 255).count(),
+            _ => unreachable!(),
+        };
+        assert!(consumed_ab > consumed_a);
+
+        // Undo Color B -> layer B gone, consumed_mask restored to Color A count.
+        assert_eq!(ed.undo().as_deref(), Some("Layer — Green #22A044"));
+        assert_eq!(ed.doc.layers.len(), 2);
+        assert!(ed.doc.find(path_b).is_none());
+        let consumed_after_undo = match &ed.doc.find(src).unwrap().kind {
+            ObjectKind::Image(i) => i.consumed_mask.as_ref().unwrap().iter().filter(|&&v| v == 255).count(),
+            _ => unreachable!(),
+        };
+        assert_eq!(consumed_after_undo, consumed_a);
+
+        // Reset Extracted Mask -> consumed_mask cleared, undo restores it.
+        ed.reset_image_consumed_mask(src).unwrap();
+        assert!(matches!(&ed.doc.find(src).unwrap().kind, ObjectKind::Image(i) if i.consumed_mask.is_none()));
+        assert_eq!(ed.undo().as_deref(), Some("Reset Extracted Mask"));
+        assert!(matches!(&ed.doc.find(src).unwrap().kind, ObjectKind::Image(i) if i.consumed_mask.is_some()));
     }
 
     #[test]

@@ -217,6 +217,7 @@ impl StudioApp {
         self.canvas.overlay.clear();
         self.canvas.trace_preview.clear();
         self.canvas.clear_wand_overlay();
+        self.canvas.crop_image = None;
         self.trace.reset();
         let page = self.canvas.fit_rect(self.editor.doc.page.rect());
         let r = self.editor.doc.bounds().map_or(page, |b| b.union(page));
@@ -1005,7 +1006,7 @@ fn load_image(path: &Path) -> Result<ImageData, String> {
     if width_px == 0 || height_px == 0 {
         return Err("the image is empty".into());
     }
-    Ok(ImageData { encoded: encoded.into(), width_px, height_px, rect: [0.0; 4] })
+    Ok(ImageData { encoded: encoded.into(), width_px, height_px, rect: [0.0; 4], consumed_mask: None, crop_rect: None })
 }
 
 fn display_name(p: &Path) -> String {

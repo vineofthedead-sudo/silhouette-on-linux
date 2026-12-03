@@ -594,6 +594,105 @@ pub fn fill_interior_holes(mask: &[bool], width: usize, height: usize) -> Vec<bo
 /// Tight pixel crop rectangle `(x, y, width, height)`.
 pub type PixelCrop = (u32, u32, u32, u32);
 
+/// Morphological dilation (8-connected square kernel of `radius` pixels) to remove anti-aliased
+/// edge fringe when punching out extracted pixels from a source image.
+pub fn dilate_mask(mask: &[bool], width: usize, height: usize, radius: usize) -> Vec<bool> {
+    let total = width * height;
+    if radius == 0 || width == 0 || height == 0 || mask.len() < total {
+        return mask.to_vec();
+    }
+    let r = radius as isize;
+    let mut out = vec![false; total];
+    for y in 0..height {
+        for x in 0..width {
+            if !mask[y * width + x] {
+                continue;
+            }
+            let y0 = (y as isize - r).max(0) as usize;
+            let y1 = (y as isize + r).min(height as isize - 1) as usize;
+            let x0 = (x as isize - r).max(0) as usize;
+            let x1 = (x as isize + r).min(width as isize - 1) as usize;
+            for ny in y0..=y1 {
+                let row = ny * width;
+                for nx in x0..=x1 {
+                    out[row + nx] = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Computes the average RGB color of all `mask == true` opaque pixels in `rgba`.
+pub fn sample_average_rgb(rgba: &[u8], width: usize, height: usize, mask: &[bool]) -> Option<[u8; 3]> {
+    let total = width * height;
+    if width == 0 || height == 0 || rgba.len() < total * 4 || mask.len() < total {
+        return None;
+    }
+    let (mut sr, mut sg, mut sb, mut count) = (0u64, 0u64, 0u64, 0u64);
+    for (i, &on) in mask.iter().take(total).enumerate() {
+        if on {
+            let p = i * 4;
+            if rgba[p + 3] > 0 {
+                sr += u64::from(rgba[p]);
+                sg += u64::from(rgba[p + 1]);
+                sb += u64::from(rgba[p + 2]);
+                count += 1;
+            }
+        }
+    }
+    (count > 0).then(|| [(sr / count) as u8, (sg / count) as u8, (sb / count) as u8])
+}
+
+/// Zeroes the alpha channel of `rgba` (`width × height`) wherever `consumed` (`mask_w × mask_h`)
+/// is non-zero (`>= 128`), scaling coordinates when texture/trace resolution differs from the mask.
+pub fn apply_consumed_mask_to_rgba(
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    consumed: &[u8],
+    mask_w: usize,
+    mask_h: usize,
+) {
+    if width == 0 || height == 0 || mask_w == 0 || mask_h == 0 || rgba.len() < width * height * 4 || consumed.len() < mask_w * mask_h {
+        return;
+    }
+    for y in 0..height {
+        let my = (y * mask_h / height).min(mask_h - 1);
+        let mrow = my * mask_w;
+        for x in 0..width {
+            let mx = (x * mask_w / width).min(mask_w - 1);
+            if consumed[mrow + mx] >= 128 {
+                rgba[(y * width + x) * 4 + 3] = 0;
+            }
+        }
+    }
+}
+
+/// Crops an RGBA buffer to normalized `[u0, v0, u1, v1]` (`0.0..=1.0`).
+pub fn crop_rgba_normalized(rgba: &[u8], width: usize, height: usize, crop: [f64; 4]) -> (Vec<u8>, u32, u32) {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return (Vec::new(), 0, 0);
+    }
+    let u0 = crop[0].clamp(0.0, 1.0);
+    let v0 = crop[1].clamp(0.0, 1.0);
+    let u1 = crop[2].clamp(u0, 1.0);
+    let v1 = crop[3].clamp(v0, 1.0);
+    let x0 = ((u0 * width as f64).floor() as usize).min(width.saturating_sub(1));
+    let y0 = ((v0 * height as f64).floor() as usize).min(height.saturating_sub(1));
+    let x1 = ((u1 * width as f64).ceil() as usize).clamp(x0 + 1, width);
+    let y1 = ((v1 * height as f64).ceil() as usize).clamp(y0 + 1, height);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut out = vec![0u8; cw * ch * 4];
+    for y in 0..ch {
+        let src_start = ((y0 + y) * width + x0) * 4;
+        let dst_start = y * cw * 4;
+        out[dst_start..dst_start + cw * 4].copy_from_slice(&rgba[src_start..src_start + cw * 4]);
+    }
+    (out, cw as u32, ch as u32)
+}
+
 /// Produces a tightly cropped transparent-background RGBA image keeping only `keep == true` pixels.
 /// Returns `(rgba_bytes, (crop_x, crop_y, crop_w, crop_h))` or `None` if `keep` is empty.
 pub fn mask_to_masked_rgba(
@@ -857,5 +956,14 @@ mod tests {
         // trace_soft_mask produces a clean contour for the filled mask.
         let paths = trace_soft_mask(&filled, 20, 20, &TraceOptions { blur_sigma: 0.5, ..TraceOptions::default() });
         assert_eq!(paths.len(), 1);
+
+        // dilate_mask expands a 1px seed into a 3x3 block (9 pixels).
+        let mut dot = vec![false; 10 * 10];
+        dot[5 * 10 + 5] = true;
+        let dilated = dilate_mask(&dot, 10, 10, 1);
+        assert_eq!(dilated.iter().filter(|&&b| b).count(), 9);
+
+        // sample_average_rgb returns the exact red color of square 1.
+        assert_eq!(sample_average_rgb(&rgba, 20, 20, &mask), Some([220, 30, 30]));
     }
 }

@@ -262,8 +262,15 @@ pub struct ImageData {
     pub encoded: SharedBytes,
     pub width_px: u32,
     pub height_px: u32,
-    /// Placement rectangle in local coordinates (mm).
+    /// Placement rectangle of the full uncropped image in local coordinates (mm).
     pub rect: [f64; 4],
+    /// Optional non-destructive extraction mask (`width_px × height_px`): `0` = visible,
+    /// `255` = already extracted to a vector layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_mask: Option<Vec<u8>>,
+    /// Optional normalized crop rectangle `[u0, v0, u1, v1]` in `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_rect: Option<[f64; 4]>,
 }
 
 impl ImageData {
@@ -271,19 +278,60 @@ impl ImageData {
     pub fn from_png(encoded: impl Into<SharedBytes>, rect: Rect) -> Option<Self> {
         let encoded = encoded.into();
         let (width_px, height_px) = png_size(&encoded)?;
-        Some(Self { encoded, width_px, height_px, rect: [rect.x0, rect.y0, rect.x1, rect.y1] })
+        Some(Self {
+            encoded,
+            width_px,
+            height_px,
+            rect: [rect.x0, rect.y0, rect.x1, rect.y1],
+            consumed_mask: None,
+            crop_rect: None,
+        })
     }
 
     /// Wraps PNG or JPEG bytes, reading the pixel size from the image header.
     pub fn from_encoded(encoded: impl Into<SharedBytes>, rect: Rect) -> Option<Self> {
         let encoded = encoded.into();
         let (width_px, height_px) = image_size(&encoded)?;
-        Some(Self { encoded, width_px, height_px, rect: [rect.x0, rect.y0, rect.x1, rect.y1] })
+        Some(Self {
+            encoded,
+            width_px,
+            height_px,
+            rect: [rect.x0, rect.y0, rect.x1, rect.y1],
+            consumed_mask: None,
+            crop_rect: None,
+        })
     }
 
+    /// Full uncropped placement rectangle in local coordinates (mm).
     pub fn placement(&self) -> Rect {
         let [x0, y0, x1, y1] = self.rect;
         Rect::new(x0, y0, x1, y1)
+    }
+
+    /// Clamped normalized crop UV rectangle `[u0, v0, u1, v1]` in `[0.0, 1.0]`.
+    pub fn crop_uv(&self) -> [f64; 4] {
+        match self.crop_rect {
+            Some([u0, v0, u1, v1]) => {
+                let u0 = u0.clamp(0.0, 0.99);
+                let v0 = v0.clamp(0.0, 0.99);
+                let u1 = u1.clamp(u0 + 0.01, 1.0);
+                let v1 = v1.clamp(v0 + 0.01, 1.0);
+                [u0, v0, u1, v1]
+            }
+            None => [0.0, 0.0, 1.0, 1.0],
+        }
+    }
+
+    /// Visible (cropped) placement rectangle in local coordinates (mm).
+    pub fn visible_placement(&self) -> Rect {
+        let r = self.placement();
+        let [u0, v0, u1, v1] = self.crop_uv();
+        Rect::new(
+            r.x0 + u0 * r.width(),
+            r.y0 + v0 * r.height(),
+            r.x0 + u1 * r.width(),
+            r.y0 + v1 * r.height(),
+        )
     }
 
     /// MIME type from the encoded bytes' signature.
@@ -481,7 +529,7 @@ impl Object {
                 }
             }
             ObjectKind::Image(img) if images => {
-                out.push(ops::transformed(&ss_geom::Shape::to_path(&img.placement(), 0.0), m));
+                out.push(ops::transformed(&ss_geom::Shape::to_path(&img.visible_placement(), 0.0), m));
             }
             ObjectKind::Image(_) => {}
         }
