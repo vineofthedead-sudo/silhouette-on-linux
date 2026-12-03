@@ -33,6 +33,7 @@ protocol — no Windows, no Wine, no virtual machine.
 | Text tool | ✅ Implemented | Any installed font, bold/italic (synthetic slant when no italic face), size, letter and line spacing, re-editable, convert to paths. Simple left-aligned layout: no ligatures or right-to-left shaping |
 | Raster images & Auto-Trace | ✅ Implemented | PNG/JPEG placement and rendering, images embedded in `.studio3` and `.craft` files, page background image, and Auto-Trace (`Trace` & `Trace Outer Edge` with threshold, smoothing, and live preview) |
 | Knife & Eraser tools | ✅ Implemented | Straight (`Shift`-snap) / freehand (`Ctrl`-drag) Knife slicing; Round / Square brush Eraser subtraction preserving `EvenOdd` holes |
+| Auto-Trace & Magic Wand (`W`) | ✅ Implemented | Gaussian pre-smoothed (`Scale`) sub-pixel Marching Squares + Bézier fitting, `Trace` / `Trace Outer Edge` / `Trace & Detach`, and interactive Magic Wand color selection (`Shift` add, `Alt` subtract, `Contiguous`, `Invert`) |
 | Warp / nest tools | ❌ Not yet implemented | |
 | `.studio3` / `.studio` read | ✅ Implemented | Validated against 178 real-world and 39 stock files, including solid/gradient/pattern fills, strokes, placed images, and embedded preview fidelity |
 | `.studio3` / `.studio` write | ❌ Not yet implemented | Use the native `.ssrs` project format, `.craft`, or SVG/DXF export |

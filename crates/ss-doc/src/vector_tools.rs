@@ -199,6 +199,52 @@ impl Editor {
         })
     }
 
+    /// Replaces `source` with a cropped transparent-background PNG (`detached_png`, covering pixel
+    /// rect `crop_px = (x, y, w, h)` in `raster`) and places the outer cut contour on `layer` as
+    /// one undoable edit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_and_detach(
+        &mut self,
+        source: ObjectId,
+        layer: LayerId,
+        paths_px: &[BezPath],
+        raster: (u32, u32),
+        detached_png: Vec<u8>,
+        crop_px: (u32, u32, u32, u32),
+        name: &str,
+    ) -> Result<ObjectId, EditError> {
+        let m = self.trace_transform(source, raster).ok_or(EditError::NotApplicable("Trace & Detach needs a placed image"))?;
+        if paths_px.is_empty() || crop_px.2 == 0 || crop_px.3 == 0 {
+            return Err(EditError::EmptyResult);
+        }
+        let src_rect = match self.doc.find(source).map(|o| &o.kind) {
+            Some(ObjectKind::Image(img)) => img.placement(),
+            _ => return Err(EditError::NotApplicable("Trace & Detach needs a placed image")),
+        };
+        let sx = src_rect.width() / f64::from(raster.0);
+        let sy = src_rect.height() / f64::from(raster.1);
+        let new_rect = Rect::new(
+            src_rect.x0 + f64::from(crop_px.0) * sx,
+            src_rect.y0 + f64::from(crop_px.1) * sy,
+            src_rect.x0 + f64::from(crop_px.0 + crop_px.2) * sx,
+            src_rect.y0 + f64::from(crop_px.1 + crop_px.3) * sy,
+        );
+        let new_img = ImageData::from_png(detached_png, new_rect)
+            .ok_or(EditError::Invalid("detached image is not a valid PNG"))?;
+        let path = ops::transformed(&ops::combine(paths_px), m);
+        let label = name.to_string();
+        self.apply(name, |d, sel| {
+            if let Some(ObjectKind::Image(img)) = d.find_mut(source).map(|o| &mut o.kind) {
+                *img = new_img;
+            }
+            let o = Object::path(label, layer, path);
+            let id = o.id;
+            d.objects.push(o);
+            *sel = vec![source, id];
+            Ok(id)
+        })
+    }
+
     /// The editable path of a single, ungrouped path object in its own coordinates.
     pub fn path_nodes(&self, id: ObjectId) -> Option<NodePath> {
         match &self.doc.find(id)?.kind {

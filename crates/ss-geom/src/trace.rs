@@ -4,7 +4,7 @@
 //! Douglas–Peucker and optionally fitted with cubic Béziers. All coordinates are in pixels,
 //! x right and y down; pixel `(i, j)` covers `[i, i+1] × [j, j+1]`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use kurbo::{BezPath, Point};
 
@@ -17,6 +17,8 @@ pub struct TraceOptions {
     pub threshold: u8,
     /// Trace the light areas instead of the dark ones.
     pub invert: bool,
+    /// Separable Gaussian pre-smoothing radius in pixels (0.0–4.0) applied before contour extraction.
+    pub blur_sigma: f64,
     /// 0 keeps straight polygon edges; 1 fits smooth curves and rounds more corners.
     pub smoothing: f64,
     /// Contours enclosing less than this many pixels are dropped as specks.
@@ -27,7 +29,28 @@ pub struct TraceOptions {
 
 impl Default for TraceOptions {
     fn default() -> Self {
-        Self { threshold: 128, invert: false, smoothing: 0.5, min_area_px: 4.0, outer_only: false }
+        Self { threshold: 128, invert: false, blur_sigma: 0.0, smoothing: 0.5, min_area_px: 4.0, outer_only: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WandMode {
+    Replace,
+    Add,
+    Subtract,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WandOptions {
+    /// Color matching tolerance in `0.0..=100.0` (normalized 4-channel RGBA Euclidean distance).
+    pub tolerance: f64,
+    /// When true, flood-fills only 4-connected pixels from the seed; when false, selects globally.
+    pub contiguous: bool,
+}
+
+impl Default for WandOptions {
+    fn default() -> Self {
+        Self { tolerance: 24.0, contiguous: true }
     }
 }
 
@@ -373,18 +396,246 @@ fn filter_outer_only(loops: &mut Vec<Vec<Point>>) {
     loops.retain(|_| it.next().unwrap_or(false));
 }
 
-/// Traces an RGBA image directly using sub-pixel grayscale/alpha Marching Squares.
+/// Separable 1D Gaussian blur over a scalar field (`width × height`, row-major).
+pub fn gaussian_blur_field(field: &[f64], width: usize, height: usize, sigma: f64) -> Vec<f64> {
+    let sigma = sigma.clamp(0.0, 4.0);
+    if sigma <= 0.05 || width == 0 || height == 0 || field.len() < width * height {
+        return field.to_vec();
+    }
+    let radius = (sigma * 3.0).ceil().min(12.0) as isize;
+    let two_s2 = 2.0 * sigma * sigma;
+    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
+    let mut sum = 0.0;
+    for k in -radius..=radius {
+        let w = (-((k * k) as f64) / two_s2).exp();
+        kernel.push(w);
+        sum += w;
+    }
+    for w in &mut kernel {
+        *w /= sum;
+    }
+
+    let mut horiz = vec![0.0; width * height];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let mut acc = 0.0;
+            for (ki, &w) in kernel.iter().enumerate() {
+                let sx = (x as isize + ki as isize - radius).clamp(0, width as isize - 1) as usize;
+                acc += field[row + sx] * w;
+            }
+            horiz[row + x] = acc;
+        }
+    }
+
+    let mut out = vec![0.0; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = 0.0;
+            for (ki, &w) in kernel.iter().enumerate() {
+                let sy = (y as isize + ki as isize - radius).clamp(0, height as isize - 1) as usize;
+                acc += horiz[sy * width + x] * w;
+            }
+            out[y * width + x] = acc;
+        }
+    }
+    out
+}
+
+/// Traces an RGBA image directly using optional Gaussian pre-smoothing and sub-pixel Marching Squares.
 pub fn trace_rgba(rgba: &[u8], width: usize, height: usize, opts: &TraceOptions) -> Vec<BezPath> {
     if width == 0 || height == 0 || rgba.len() < width * height * 4 {
         return Vec::new();
     }
-    let field = signed_field_from_rgba(rgba, width, height, opts.threshold, opts.invert);
+    let raw = signed_field_from_rgba(rgba, width, height, opts.threshold, opts.invert);
+    let field = gaussian_blur_field(&raw, width, height, opts.blur_sigma);
     let mut loops = marching_squares_loops(&field, width, height);
     loops.retain(|l| contour_area(l).abs() >= opts.min_area_px);
     if opts.outer_only {
         filter_outer_only(&mut loops);
     }
     loops.iter().map(|l| to_path(l, opts.smoothing, true)).collect()
+}
+
+/// Traces a boolean selection mask (e.g. from Magic Wand) using optional Gaussian pre-smoothing
+/// and sub-pixel Marching Squares + Bézier curve fitting.
+pub fn trace_soft_mask(mask: &[bool], width: usize, height: usize, opts: &TraceOptions) -> Vec<BezPath> {
+    if width == 0 || height == 0 || mask.len() < width * height {
+        return Vec::new();
+    }
+    let raw: Vec<f64> = mask.iter().take(width * height).map(|&b| if b { 127.0 } else { -127.0 }).collect();
+    let field = gaussian_blur_field(&raw, width, height, opts.blur_sigma);
+    let mut loops = marching_squares_loops(&field, width, height);
+    loops.retain(|l| contour_area(l).abs() >= opts.min_area_px);
+    if opts.outer_only {
+        filter_outer_only(&mut loops);
+    }
+    loops.iter().map(|l| to_path(l, opts.smoothing, true)).collect()
+}
+
+/// Magic Wand color selection: flood-fills contiguous matching pixels (or all matching pixels when
+/// `opts.contiguous` is false) within `opts.tolerance` (`0..=100`).
+pub fn magic_wand_select(rgba: &[u8], width: usize, height: usize, seed: (usize, usize), opts: &WandOptions) -> Vec<bool> {
+    let total = width * height;
+    let mut out = vec![false; total];
+    if width == 0 || height == 0 || seed.0 >= width || seed.1 >= height || rgba.len() < total * 4 {
+        return out;
+    }
+    let sidx = (seed.1 * width + seed.0) * 4;
+    let (sr, sg, sb, sa) = (
+        f64::from(rgba[sidx]),
+        f64::from(rgba[sidx + 1]),
+        f64::from(rgba[sidx + 2]),
+        f64::from(rgba[sidx + 3]),
+    );
+    let max_d = opts.tolerance.clamp(0.0, 100.0) / 100.0 * 510.0;
+    let max_d2 = max_d * max_d;
+    let matches = |idx: usize| -> bool {
+        let p = idx * 4;
+        let dr = f64::from(rgba[p]) - sr;
+        let dg = f64::from(rgba[p + 1]) - sg;
+        let db = f64::from(rgba[p + 2]) - sb;
+        let da = f64::from(rgba[p + 3]) - sa;
+        dr * dr + dg * dg + db * db + da * da <= max_d2
+    };
+
+    if !opts.contiguous {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = matches(i);
+        }
+        return out;
+    }
+
+    let start = seed.1 * width + seed.0;
+    out[start] = true;
+    let mut q = VecDeque::new();
+    q.push_back(seed);
+    while let Some((x, y)) = q.pop_front() {
+        let neighbors = [
+            x.checked_sub(1).map(|nx| (nx, y)),
+            (x + 1 < width).then_some((x + 1, y)),
+            y.checked_sub(1).map(|ny| (x, ny)),
+            (y + 1 < height).then_some((x, y + 1)),
+        ];
+        for (nx, ny) in neighbors.into_iter().flatten() {
+            let ni = ny * width + nx;
+            if !out[ni] && matches(ni) {
+                out[ni] = true;
+                q.push_back((nx, ny));
+            }
+        }
+    }
+    out
+}
+
+/// Combines `delta` into `base` using Replace, Add, or Subtract semantics.
+pub fn combine_mask(base: &mut [bool], delta: &[bool], mode: WandMode) {
+    match mode {
+        WandMode::Replace => {
+            let n = base.len().min(delta.len());
+            base[..n].copy_from_slice(&delta[..n]);
+        }
+        WandMode::Add => {
+            for (b, &d) in base.iter_mut().zip(delta) {
+                *b |= d;
+            }
+        }
+        WandMode::Subtract => {
+            for (b, &d) in base.iter_mut().zip(delta) {
+                *b &= !d;
+            }
+        }
+    }
+}
+
+/// Returns the boolean complement of `mask`.
+pub fn invert_mask(mask: &[bool]) -> Vec<bool> {
+    mask.iter().map(|&b| !b).collect()
+}
+
+/// Fills interior holes surrounded by `true` pixels (preserving exterior background reachable from
+/// any image border). Used by Trace & Detach so interior highlights stay opaque.
+pub fn fill_interior_holes(mask: &[bool], width: usize, height: usize) -> Vec<bool> {
+    let total = width * height;
+    if width == 0 || height == 0 || mask.len() < total {
+        return Vec::new();
+    }
+    let mut exterior = vec![false; total];
+    let mut q = VecDeque::new();
+    let push = |x: usize, y: usize, ext: &mut [bool], q: &mut VecDeque<(usize, usize)>| {
+        let i = y * width + x;
+        if !mask[i] && !ext[i] {
+            ext[i] = true;
+            q.push_back((x, y));
+        }
+    };
+    for x in 0..width {
+        push(x, 0, &mut exterior, &mut q);
+        push(x, height - 1, &mut exterior, &mut q);
+    }
+    for y in 0..height {
+        push(0, y, &mut exterior, &mut q);
+        push(width - 1, y, &mut exterior, &mut q);
+    }
+    while let Some((x, y)) = q.pop_front() {
+        let neighbors = [
+            x.checked_sub(1).map(|nx| (nx, y)),
+            (x + 1 < width).then_some((x + 1, y)),
+            y.checked_sub(1).map(|ny| (x, ny)),
+            (y + 1 < height).then_some((x, y + 1)),
+        ];
+        for (nx, ny) in neighbors.into_iter().flatten() {
+            push(nx, ny, &mut exterior, &mut q);
+        }
+    }
+    exterior.into_iter().map(|e| !e).collect()
+}
+
+/// Tight pixel crop rectangle `(x, y, width, height)`.
+pub type PixelCrop = (u32, u32, u32, u32);
+
+/// Produces a tightly cropped transparent-background RGBA image keeping only `keep == true` pixels.
+/// Returns `(rgba_bytes, (crop_x, crop_y, crop_w, crop_h))` or `None` if `keep` is empty.
+pub fn mask_to_masked_rgba(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    keep: &[bool],
+) -> Option<(Vec<u8>, PixelCrop)> {
+    let total = width * height;
+    if width == 0 || height == 0 || rgba.len() < total * 4 || keep.len() < total {
+        return None;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (width, height, 0usize, 0usize);
+    let mut any = false;
+    for y in 0..height {
+        for x in 0..width {
+            if keep[y * width + x] {
+                any = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let crop_w = max_x - min_x + 1;
+    let crop_h = max_y - min_y + 1;
+    let mut out = vec![0u8; crop_w * crop_h * 4];
+    for y in 0..crop_h {
+        for x in 0..crop_w {
+            let src_i = (min_y + y) * width + (min_x + x);
+            if keep[src_i] {
+                let dst = (y * crop_w + x) * 4;
+                let src = src_i * 4;
+                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+    }
+    Some((out, (min_x as u32, min_y as u32, crop_w as u32, crop_h as u32)))
 }
 
 /// Traces `mask` (`width × height`, row-major) into closed paths in pixel coordinates.
@@ -535,5 +786,76 @@ mod tests {
         assert_eq!(paths.len(), 1);
         let lines = paths[0].elements().iter().filter(|e| matches!(e, kurbo::PathEl::LineTo(..))).count();
         assert!(lines >= 3, "expected straight rectangle edges, got lines={lines} elements={:?}", paths[0].elements());
+    }
+
+    #[test]
+    fn gaussian_pre_smoothing_cleans_noisy_bitmap_trace() {
+        // Hard-edged disc with salt-and-pepper noise speckles around it.
+        let rgba = rgba_from_gray(64, 64, |x, y| {
+            let inside = (x as f64 - 32.0).hypot(y as f64 - 32.0) <= 18.0;
+            let noise = (x * 7 + y * 13) % 29 == 0;
+            if inside ^ noise { 20 } else { 245 }
+        });
+        let raw = trace_rgba(&rgba, 64, 64, &TraceOptions { blur_sigma: 0.0, min_area_px: 1.0, ..TraceOptions::default() });
+        let blurred = trace_rgba(&rgba, 64, 64, &TraceOptions { blur_sigma: 1.5, min_area_px: 4.0, ..TraceOptions::default() });
+        assert!(raw.len() > blurred.len(), "expected blur to remove speckles: raw={} blurred={}", raw.len(), blurred.len());
+        assert_eq!(blurred.len(), 1);
+    }
+
+    #[test]
+    fn magic_wand_contiguous_global_combine_invert_and_detach() {
+        // 20x20 white background with two separated red squares (2..7, 2..7) and (13..18, 13..18),
+        // plus a white hole inside the first red square (4..5, 4..5).
+        let mut rgba = vec![255u8; 20 * 20 * 4];
+        let mut paint = |x: usize, y: usize, c: [u8; 4]| {
+            let i = (y * 20 + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&c);
+        };
+        for y in 2..7 {
+            for x in 2..7 {
+                paint(x, y, [220, 30, 30, 255]);
+            }
+        }
+        paint(4, 4, [255, 255, 255, 255]); // interior hole
+        for y in 13..18 {
+            for x in 13..18 {
+                paint(x, y, [220, 30, 30, 255]);
+            }
+        }
+
+        // Contiguous click on first red square selects only the 24 red pixels of square 1.
+        let mut mask = magic_wand_select(&rgba, 20, 20, (2, 2), &WandOptions { tolerance: 10.0, contiguous: true });
+        assert_eq!(mask.iter().filter(|&&b| b).count(), 24);
+
+        // Shift+Click (Add) on second red square adds 25 more pixels -> 49.
+        let add = magic_wand_select(&rgba, 20, 20, (14, 14), &WandOptions { tolerance: 10.0, contiguous: true });
+        combine_mask(&mut mask, &add, WandMode::Add);
+        assert_eq!(mask.iter().filter(|&&b| b).count(), 49);
+
+        // Alt+Click (Subtract) removes second square -> 24.
+        combine_mask(&mut mask, &add, WandMode::Subtract);
+        assert_eq!(mask.iter().filter(|&&b| b).count(), 24);
+
+        // Non-contiguous click selects both red squares at once -> 49.
+        let global = magic_wand_select(&rgba, 20, 20, (2, 2), &WandOptions { tolerance: 10.0, contiguous: false });
+        assert_eq!(global.iter().filter(|&&b| b).count(), 49);
+
+        // Click background (0, 0) + invert selects everything except exterior white -> 50 (49 red + 1 interior white).
+        let bg = magic_wand_select(&rgba, 20, 20, (0, 0), &WandOptions { tolerance: 10.0, contiguous: true });
+        let subject = invert_mask(&bg);
+        assert_eq!(subject.iter().filter(|&&b| b).count(), 50);
+
+        // fill_interior_holes on square 1 fills pixel (4,4) -> 25 pixels.
+        let filled = fill_interior_holes(&mask, 20, 20);
+        assert_eq!(filled.iter().filter(|&&b| b).count(), 25);
+
+        // mask_to_masked_rgba crops tightly to (2, 2, 5, 5).
+        let (cropped, rect) = mask_to_masked_rgba(&rgba, 20, 20, &filled).unwrap();
+        assert_eq!(rect, (2, 2, 5, 5));
+        assert_eq!(cropped.len(), 5 * 5 * 4);
+
+        // trace_soft_mask produces a clean contour for the filled mask.
+        let paths = trace_soft_mask(&filled, 20, 20, &TraceOptions { blur_sigma: 0.5, ..TraceOptions::default() });
+        assert_eq!(paths.len(), 1);
     }
 }

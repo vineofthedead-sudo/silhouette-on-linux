@@ -10,7 +10,7 @@ tool rail, collapsible right dock and mocked Send panel.
 | Editing, canvas, layers | Stable | Editor unit tests; GUI exercised under Xvfb |
 | V5 tool rail and dock | Working | `Edit Points`, `Knife`, `Eraser`, and `Auto-Trace` unit-tested in `ss-geom` and `ss-doc`; wired in `ss-app` |
 | Text tool | Working | `ss-text` unit tests; created, edited and restyled in the GUI |
-| Images, background, Auto-Trace | Working | Real-file tests (612 placed images in 137 files); sub-pixel grayscale Marching Squares + chord-aware corner detection tested on anti-aliased circles and rectangles |
+| Images, background, Auto-Trace | Working | Real-file tests (612 placed images in 137 files); Gaussian pre-smoothed (`Scale`) sub-pixel Marching Squares, `Trace & Detach`, and Magic Wand (`W`) flood-fill / add / subtract / invert tested in `ss-geom` |
 | `.studio3` / `.studio` reading | Stable | 178 real-world and 39 stock files parsed; gradients, patterns, strokes, and thumbnail fidelity verified against embedded previews |
 | `.craft` read/write | Working | Round-trip tests; checked against the companion project's own code |
 | SVG / DXF | Stable | Round-trip tests |
@@ -36,10 +36,11 @@ mode, and double-clicking again returns to Select.
 | Text | T | Working: creates text dialog at click position |
 | Knife | K | Working: straight-line slice (`Shift` snaps 45°) or `Ctrl`-drag freehand slice; splits closed and open unlocked paths into independent objects as one undo step (`ss_geom::tools::knife_split`) |
 | Eraser | X | Working: Round or Square brush (`Tool Options` radius/shape); subtracts swept brush via `i_overlay` preserving `EvenOdd` holes and trimming open paths as one undo step (`ss_geom::tools::erase`) |
+| Magic Wand | W | Working: click placed image to select matching colors (`Tolerance` 0–100, `Contiguous` toggle, `Shift+Click` add, `Alt+Click` subtract, `Invert Selection`), live highlight + marching-ants contour preview, `Trace Selection`, `Trace Outer Edge`, and `Trace & Detach` |
 
-The right dock is a set of collapsible panels: Tool Options (contextual for Edit Points, Knife, Eraser), Page Setup (open), Send (open), Auto-Trace, Properties (with Transform X/Y/W/H, aspect lock, Rotate, Flip H/V), Replicate (directional duplicate, mirror copy, row/col, grid array, Fill Page), and Layers.
+The right dock is a set of collapsible panels: Tool Options (contextual for Edit Points, Knife, Eraser, Magic Wand), Page Setup (open), Send (open), Auto-Trace, Properties (with Transform X/Y/W/H, aspect lock, Rotate, Flip H/V), Replicate (directional duplicate, mirror copy, row/col, grid array, Fill Page), and Layers.
 
-- **Auto-Trace**: traces any selected placed raster image into `kurbo::BezPath` cut contours (`ss_geom::trace::trace_mask`), with threshold, corner smoothing, speck-area filter, invert toggle, live canvas preview (`All lines` / `Outer edge`), and `Trace` / `Trace Outer Edge` actions placing the result onto the active layer as one undo step.
+- **Auto-Trace**: traces any selected placed raster image into `kurbo::BezPath` cut contours (`ss_geom::trace::trace_rgba`), with `Threshold`, `Image smoothing (Scale)` Gaussian pre-filter (`0.0–4.0 px`), `Corner smoothing`, speck-area filter, invert toggle, live canvas preview (`All lines` / `Outer edge`), and `Trace`, `Trace Outer Edge`, and `Trace & Detach` actions placing the result onto the active layer as one undo step.
 
 - **Page Setup**: cutting mat selection (None, Cameo 12 × 12, Cameo 12 × 24,
   Portrait 8 × 12, Cameo Plus 15 × 15, Cameo Pro 24 × 24, Curio 8.5 × 6, Curio 8.5 × 12;

@@ -216,6 +216,7 @@ impl StudioApp {
         self.canvas.cancel_interaction();
         self.canvas.overlay.clear();
         self.canvas.trace_preview.clear();
+        self.canvas.clear_wand_overlay();
         self.trace.reset();
         let page = self.canvas.fit_rect(self.editor.doc.page.rect());
         let r = self.editor.doc.bounds().map_or(page, |b| b.union(page));
@@ -1047,11 +1048,14 @@ impl eframe::App for StudioApp {
             ui.add_space(4.0);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let tool = self.tool_state.active();
-                if matches!(tool, Tool::Eraser | Tool::Knife | Tool::EditPoints) {
+                if matches!(tool, Tool::Eraser | Tool::Knife | Tool::EditPoints | Tool::MagicWand) {
                     egui::CollapsingHeader::new("Tool Options").default_open(true).show(ui, |ui| {
                         ui.weak(tool.hint());
                         if tool == Tool::EditPoints {
                             self.canvas.edit_points_ui(ui, &mut self.editor, &mut self.status);
+                        }
+                        if tool == Tool::MagicWand {
+                            self.trace.wand_ui(ui, &mut self.editor, self.active_layer, &mut self.canvas, &mut self.status);
                         }
                         if tool == Tool::Eraser {
                             ui.horizontal(|ui| {
@@ -1084,8 +1088,13 @@ impl eframe::App for StudioApp {
                 let trace_open = egui::CollapsingHeader::new("Auto-Trace").show(ui, |ui| {
                     self.trace.ui(ui, &mut self.editor, self.active_layer, &mut self.canvas, &mut self.status);
                 });
-                if trace_open.body_response.is_none() && !self.canvas.trace_preview.is_empty() {
+                if trace_open.body_response.is_none()
+                    && tool != Tool::MagicWand
+                    && !self.trace.has_wand_selection()
+                    && !self.canvas.trace_preview.is_empty()
+                {
                     self.canvas.trace_preview.clear();
+                    self.canvas.clear_wand_overlay();
                     self.trace.reset();
                 }
                 egui::CollapsingHeader::new("Properties").show(ui, |ui| {
@@ -1103,6 +1112,9 @@ impl eframe::App for StudioApp {
         egui::CentralPanel::no_frame().show(ui, |ui| {
             self.canvas.show(ui, &mut self.editor, &mut self.tool_state, &self.settings, self.active_layer, &mut actions, &mut self.status);
         });
+        if let Some((pos, add, sub)) = self.canvas.wand_click.take() {
+            self.trace.handle_wand_click(&ctx, pos, add, sub, &mut self.editor, &mut self.canvas, &mut self.status);
+        }
 
         self.dialogs(&ctx, &mut actions);
         for a in actions {

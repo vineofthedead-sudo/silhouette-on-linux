@@ -13,12 +13,13 @@ pub enum Tool {
     Text,
     Knife,
     Eraser,
+    MagicWand,
 }
 
 impl Tool {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Select, Self::EditPoints, Self::Line, Self::Rectangle, Self::Ellipse,
-        Self::Polyline, Self::Freehand, Self::Text, Self::Knife, Self::Eraser,
+        Self::Polyline, Self::Freehand, Self::Text, Self::Knife, Self::Eraser, Self::MagicWand,
     ];
 
     pub fn label(self) -> &'static str {
@@ -33,6 +34,7 @@ impl Tool {
             Self::Text => "Text",
             Self::Knife => "Knife",
             Self::Eraser => "Eraser",
+            Self::MagicWand => "Magic Wand",
         }
     }
 
@@ -48,6 +50,7 @@ impl Tool {
             Self::Text => "Click where the top-left corner of the text should go",
             Self::Knife => "Drag a cut across shapes to split them; Shift snaps to 45°, Ctrl-drag slices freehand",
             Self::Eraser => "Drag to erase parts of shapes; brush size and shape are under Tool Options",
+            Self::MagicWand => "Click an image to select matching colors; Shift+click adds, Alt+click subtracts",
         }
     }
 }

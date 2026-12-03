@@ -46,6 +46,7 @@ pub fn tool_key(tool: Tool) -> Key {
         Tool::Text => Key::T,
         Tool::Knife => Key::K,
         Tool::Eraser => Key::X,
+        Tool::MagicWand => Key::W,
     }
 }
 
@@ -155,6 +156,9 @@ pub struct Canvas {
     pub simplify_tolerance_mm: f64,
     /// Auto-Trace preview contours in page mm, drawn over the design.
     pub trace_preview: Vec<Vec<Point>>,
+    /// Pending Magic Wand click: `(pos_mm, shift_add, alt_subtract)`.
+    pub wand_click: Option<(Point, bool, bool)>,
+    wand_overlay: Option<(ObjectId, egui::TextureHandle)>,
 }
 
 impl Default for Canvas {
@@ -180,6 +184,8 @@ impl Default for Canvas {
             corner_nodes: HashSet::new(),
             simplify_tolerance_mm: 0.2,
             trace_preview: Vec::new(),
+            wand_click: None,
+            wand_overlay: None,
         }
     }
 }
@@ -534,18 +540,31 @@ impl Canvas {
         self.textures.retain(|k, _| used.contains(k));
     }
 
-    fn image_shape(&self, origin: Pos2, img: &ImageData, m: Affine) -> Option<Shape> {
-        let tex = self.textures.get(&image_key(img))?.as_ref()?;
-        let r = img.placement();
+    pub fn set_wand_overlay(&mut self, ctx: &egui::Context, id: ObjectId, width: u32, height: u32, rgba: Vec<u8>) {
+        let img = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+        let tex = ctx.load_texture("wand-mask", img, egui::TextureOptions::NEAREST);
+        self.wand_overlay = Some((id, tex));
+    }
+
+    pub fn clear_wand_overlay(&mut self) {
+        self.wand_overlay = None;
+    }
+
+    fn textured_quad(&self, origin: Pos2, tex_id: egui::TextureId, r: Rect, m: Affine) -> Shape {
         let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| self.view.to_screen(origin, m * Point::new(x, y)));
         let uvs = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
-        let mut mesh = egui::Mesh::with_texture(tex.id());
+        let mut mesh = egui::Mesh::with_texture(tex_id);
         for (pos, uv) in corners.into_iter().zip(uvs) {
             mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: Color32::WHITE });
         }
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
-        Some(Shape::mesh(mesh))
+        Shape::mesh(mesh)
+    }
+
+    fn image_shape(&self, origin: Pos2, img: &ImageData, m: Affine) -> Option<Shape> {
+        let tex = self.textures.get(&image_key(img))?.as_ref()?;
+        Some(self.textured_quad(origin, tex.id(), img.placement(), m))
     }
 
     /// Topmost visible, unlocked object under `p`.
@@ -709,6 +728,13 @@ impl Canvas {
                     }
                 }
                 Tool::Knife | Tool::Eraser => self.finish_vector_tool(tool, &resp, completed.as_ref(), editor, mods, status),
+                Tool::MagicWand => {
+                    if resp.clicked()
+                        && let Some(p) = pointer_doc
+                    {
+                        self.wand_click = Some((p, mods.shift, mods.alt));
+                    }
+                }
             }
         }
 
@@ -1469,10 +1495,23 @@ impl Canvas {
             }
             _ => {}
         }
+        if let Some((wid, tex)) = &self.wand_overlay
+            && let Some(obj) = editor.doc.find(*wid)
+            && let ObjectKind::Image(img) = &obj.kind
+        {
+            painter.add(self.textured_quad(origin, tex.id(), img.placement(), obj.transform));
+        }
+        let wand_ants = self.wand_overlay.is_some();
         for line in &self.trace_preview {
-            let pts = self.screen_points(origin, line, Affine::IDENTITY);
+            let mut pts = self.screen_points(origin, line, Affine::IDENTITY);
             if pts.len() >= 3 {
-                painter.add(Shape::closed_line(pts, Stroke::new(1.5, Color32::from_rgb(0xd0, 0x30, 0xc0))));
+                if wand_ants {
+                    pts.push(pts[0]);
+                    painter.add(Shape::line(pts.clone(), Stroke::new(1.5, Color32::from_rgb(0x10, 0x20, 0x30))));
+                    painter.extend(Shape::dashed_line(&pts, Stroke::new(1.5, Color32::from_rgb(0x30, 0xe8, 0xff)), 5.0, 5.0));
+                } else {
+                    painter.add(Shape::closed_line(pts, Stroke::new(1.5, Color32::from_rgb(0xd0, 0x30, 0xc0))));
+                }
             }
         }
         if let Some(gesture) = gesture {
