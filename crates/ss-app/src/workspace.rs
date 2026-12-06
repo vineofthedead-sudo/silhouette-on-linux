@@ -2,9 +2,11 @@
 //! file paths, active layer, mat display and viewport. The type has no UI dependencies so the
 //! tab and close-prompt rules can be unit tested.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ss_doc::{CuttingMat, Document, Editor, LayerId, Page};
+use ss_doc::{CuttingMat, Document, EditError, Editor, Layer, LayerId, Object, ObjectKind, Page};
+use ss_geom::{Affine, Vec2};
 
 use crate::canvas::{Canvas, Viewport};
 
@@ -78,7 +80,39 @@ pub enum CloseStep {
     Prompt,
 }
 
+/// Objects copied from any tab, with the layers they sat on. It belongs to the workspace, not a
+/// tab, so a design can be copied into another open document.
+#[derive(Default)]
+pub struct Clipboard {
+    objects: Vec<Object>,
+    layers: Vec<Layer>,
+    pastes: u32,
+}
+
+impl Clipboard {
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
+}
+
+fn collect_layers(o: &Object, out: &mut Vec<LayerId>) {
+    if !out.contains(&o.layer) {
+        out.push(o.layer);
+    }
+    if let ObjectKind::Group { children } = &o.kind {
+        children.iter().for_each(|c| collect_layers(c, out));
+    }
+}
+
+fn remap_layers(o: &mut Object, map: &HashMap<LayerId, LayerId>, fallback: LayerId) {
+    o.layer = map.get(&o.layer).copied().unwrap_or(fallback);
+    if let ObjectKind::Group { children } = &mut o.kind {
+        children.iter_mut().for_each(|c| remap_layers(c, map, fallback));
+    }
+}
+
 pub struct Workspace {
+    pub clipboard: Clipboard,
     pub tabs: Vec<DocumentTab>,
     pub active: usize,
     pub pending: Option<PendingClose>,
@@ -89,7 +123,65 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(doc: Document, media: &str, tolerance: f64) -> Self {
-        Self { tabs: vec![DocumentTab::new(1, doc, tolerance)], active: 0, pending: None, next_id: 2, media: media.to_string(), tolerance }
+        Self { clipboard: Clipboard::default(), tabs: vec![DocumentTab::new(1, doc, tolerance)], active: 0, pending: None, next_id: 2, media: media.to_string(), tolerance }
+    }
+
+    /// Copies the active tab's selection (geometry, fill, stroke, cut action and layer) to the
+    /// workspace clipboard. Returns how many objects were copied.
+    pub fn copy_selection(&mut self) -> usize {
+        let editor = &self.tabs[self.active].editor;
+        let objects: Vec<Object> = editor.selected().into_iter().cloned().collect();
+        if objects.is_empty() {
+            return 0;
+        }
+        let mut ids = Vec::new();
+        objects.iter().for_each(|o| collect_layers(o, &mut ids));
+        let layers = ids.iter().filter_map(|id| editor.doc.layer(*id).cloned()).collect();
+        let n = objects.len();
+        self.clipboard = Clipboard { objects, layers, pastes: 0 };
+        n
+    }
+
+    /// Pastes the clipboard into the active tab as one undo step, each further paste `step_mm`
+    /// away from the last. Every copied layer is matched in this document by id, then by name,
+    /// and created when missing, so a design keeps its layers across tabs.
+    pub fn paste(&mut self, step_mm: f64) -> Result<usize, EditError> {
+        if self.clipboard.is_empty() {
+            return Err(EditError::NotApplicable("The clipboard is empty"));
+        }
+        self.clipboard.pastes += 1;
+        let shift = Affine::translate(Vec2::new(step_mm, step_mm) * f64::from(self.clipboard.pastes));
+        let mut objs = self.clipboard.objects.clone();
+        let src_layers = self.clipboard.layers.clone();
+        let tab = &mut self.tabs[self.active];
+        let active = tab.active_layer;
+        tab.editor.apply("Paste", move |doc, sel| {
+            let mut map = HashMap::new();
+            for src in &src_layers {
+                let id = if doc.layer(src.id).is_some() {
+                    src.id
+                } else if let Some(l) = doc.layers.iter().find(|l| l.name == src.name) {
+                    l.id
+                } else {
+                    let layer = Layer { id: Layer::new("").id, ..src.clone() };
+                    let id = layer.id;
+                    doc.layers.push(layer);
+                    id
+                };
+                map.insert(src.id, id);
+            }
+            let fallback = if doc.layer(active).is_some() { active } else { doc.default_layer() };
+            let n = objs.len();
+            *sel = Vec::with_capacity(n);
+            for o in &mut objs {
+                o.reassign_ids();
+                remap_layers(o, &map, fallback);
+                o.transform = shift * o.transform;
+                sel.push(o.id);
+            }
+            doc.objects.append(&mut objs);
+            Ok(n)
+        })
     }
 
     pub fn tab(&self) -> &DocumentTab {
@@ -319,6 +411,57 @@ mod tests {
         assert!(!w.tab().is_pristine());
         w.open_document(&mut c, Document::default(), "/tmp/x.svg".into(), None);
         assert_eq!(w.tabs.len(), 4);
+    }
+
+    #[test]
+    fn copy_in_one_tab_pastes_into_another_with_geometry_style_and_layer_name() {
+        use ss_doc::{CutAction, Rgba, Style};
+
+        let (mut w, mut c) = ws();
+        let t = w.tab_mut();
+        let petals = ss_doc::Layer { color: Rgba::rgb(200, 40, 90), ..ss_doc::Layer::new("Layer — Petals") };
+        let petals_id = petals.id;
+        t.editor.doc.layers.push(petals);
+        let mut ring = Rect::new(0.0, 0.0, 30.0, 30.0).to_path(0.0);
+        ring.extend(Rect::new(10.0, 10.0, 20.0, 20.0).to_path(0.0));
+        let mut piece = Object::path("Petal", petals_id, ring.clone());
+        piece.style = Style::paper(Rgba::rgb(200, 40, 90));
+        piece.style.stroke_width_mm = 0.3;
+        piece.cut = CutAction::Perforate;
+        let id = t.editor.add(piece);
+        t.editor.select_only(id);
+        assert_eq!(w.copy_selection(), 1);
+
+        w.new_tab(&mut c, NEW_MAT_MEDIA);
+        assert_eq!(w.tab().editor.doc.layers.len(), 1);
+        assert_eq!(w.paste(5.0).unwrap(), 1);
+        let doc = &w.tab().editor.doc;
+        let layer = doc.layers.iter().find(|l| l.name == "Layer — Petals").expect("source layer is recreated by name");
+        assert_eq!(layer.color, Rgba::rgb(200, 40, 90));
+        let o = &doc.objects[0];
+        assert_eq!(o.layer, layer.id, "pasted object lives on the recreated layer, not a foreign id");
+        assert_ne!(o.id, id);
+        assert_eq!(o.style.fill, Some(Rgba::rgb(200, 40, 90)));
+        assert_eq!(o.style.stroke, Rgba::rgb(200, 40, 90).darker(0.55));
+        assert_eq!(o.style.stroke_width_mm, 0.3);
+        assert_eq!(o.cut, CutAction::Perforate);
+        let ObjectKind::Path { path, .. } = &o.kind else { panic!("path expected") };
+        assert_eq!(**path, ring, "bezier geometry including the hole is untouched");
+        assert_eq!(o.transform.translation(), Vec2::new(5.0, 5.0));
+        assert_eq!(w.tab().editor.selection, vec![o.id]);
+
+        // A second paste reuses the layer and steps further away; one undo removes only that paste.
+        w.paste(5.0).unwrap();
+        assert_eq!(w.tab().editor.doc.layers.len(), 2);
+        assert_eq!(w.tab().editor.doc.objects[1].transform.translation(), Vec2::new(10.0, 10.0));
+        assert_eq!(w.tab_mut().editor.undo().as_deref(), Some("Paste"));
+        assert_eq!(w.tab().editor.doc.objects.len(), 1);
+
+        // Pasting back into the original tab keeps its own layer instead of duplicating it.
+        w.switch_to(&mut c, 0);
+        w.paste(5.0).unwrap();
+        assert_eq!(w.tab().editor.doc.layers.len(), 2);
+        assert_eq!(w.tab().editor.doc.objects.last().unwrap().layer, petals_id);
     }
 
     #[test]

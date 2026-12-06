@@ -142,4 +142,34 @@ mod tests {
         assert!(lines[1].closed);
         assert_eq!(to_contours([&p], 0.01).len(), 1);
     }
+
+    #[test]
+    fn compound_rings_never_bridge_between_subpaths() {
+        // Circle with a circular hole: one polyline per ring, each confined to its own radius.
+        let mut ring = Circle::new((50.0, 50.0), 20.0).to_path(1e-9);
+        for el in Circle::new((50.0, 50.0), 8.0).to_path(1e-9).elements() {
+            ring.push(*el);
+        }
+        let lines = flatten(&ring, 0.01);
+        assert_eq!(lines.len(), 2);
+        let centre = Point::new(50.0, 50.0);
+        for (l, r) in lines.iter().zip([20.0, 8.0]) {
+            assert!(l.closed);
+            assert!(l.points.iter().all(|p| (p.distance(centre) - r).abs() < 0.05), "a point left its own ring");
+        }
+
+        // A drawing command right after ClosePath starts a new subpath at the old start, so the
+        // closed ring must not be extended into it.
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((10.0, 0.0));
+        p.line_to((10.0, 10.0));
+        p.close_path();
+        p.line_to((30.0, 30.0));
+        p.line_to((40.0, 30.0));
+        let lines = flatten(&p, 0.01);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].closed && lines[0].points.len() == 3);
+        assert!(!lines[1].closed && lines[1].points[0] == Point::new(0.0, 0.0));
+    }
 }

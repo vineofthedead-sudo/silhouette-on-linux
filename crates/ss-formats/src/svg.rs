@@ -2,8 +2,11 @@
 
 use std::fmt::Write as _;
 
-use ss_doc::{Document, Object, Page, Rgba};
+use ss_doc::{Document, Object, ObjectKind, Page, Rgba};
 use ss_geom::{Affine, BezPath, FillRule, PathEl, Point};
+
+/// Group name for objects whose layer no longer exists in the document.
+const ORPHAN_LAYER: &str = "Unassigned Layer";
 
 /// `id` of the background `<image>` written by [`export`].
 const BACKGROUND_ID: &str = "ss-background";
@@ -176,6 +179,21 @@ pub fn path_data(p: &BezPath) -> String {
     d
 }
 
+/// Every visible path or text outline under `o`, in page millimetres, with the object that owns
+/// its fill and stroke (a group's children keep their own paper colours).
+fn styled_paths<'a>(o: &'a Object, parent: Affine, out: &mut Vec<(&'a Object, BezPath)>) {
+    let m = parent * o.transform;
+    match &o.kind {
+        ObjectKind::Group { children } => children.iter().filter(|c| c.visible).for_each(|c| styled_paths(c, m, out)),
+        ObjectKind::Image(_) => {}
+        ObjectKind::Path { path, .. } | ObjectKind::Text { outlines: path, .. } => {
+            if !path.elements().is_empty() {
+                out.push((o, ss_geom::ops::transformed(path, m)));
+            }
+        }
+    }
+}
+
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -303,38 +321,46 @@ pub fn export(doc: &Document) -> String {
     }
     let patterns = pattern_defs(doc, &mut s);
     let gradients = gradient_defs(doc, &mut s);
-    for layer in &doc.layers {
-        let objs: Vec<&Object> = doc.visible_objects().filter(|o| o.layer == layer.id).collect();
-        if objs.is_empty() {
-            continue;
+    // One `<g id="layer name">` per run of same-layer objects, in stacking order, so the paper
+    // layers keep their z-order. Objects whose layer is missing from the document still export.
+    let mut runs: Vec<(String, Vec<&Object>)> = Vec::new();
+    for o in doc.visible_objects() {
+        let name = doc.layer(o.layer).map_or_else(|| ORPHAN_LAYER.to_string(), |l| l.name.clone());
+        match runs.last_mut() {
+            Some((n, objs)) if *n == name => objs.push(o),
+            _ => runs.push((name, vec![o])),
         }
-        let _ = writeln!(s, r#"<g id="{}">"#, esc(&layer.name));
+    }
+    for (name, objs) in runs {
+        let _ = writeln!(s, r#"<g id="{}">"#, esc(&name));
         for o in objs {
             for (img, m) in o.page_images() {
                 let _ = writeln!(s, "{}", image_element(img, m, &format!(r#"data-name="{}""#, esc(&o.name))));
             }
-            let fill = match patterns.get(&o.id).or_else(|| gradients.get(&o.id)) {
-                Some(id) => format!("url(#{id})"),
-                None => o.style.fill.map_or("none".to_string(), Rgba::to_hex),
-            };
-            let rule = if o.fill_rule() == FillRule::EvenOdd { r#" fill-rule="evenodd""# } else { "" };
-            let stroke = if o.style.stroke.a == 0 { "none".to_string() } else { o.style.stroke.to_hex() };
-            let dash = if o.style.dash_mm.is_empty() {
-                String::new()
-            } else {
-                let vals: Vec<String> = o.style.dash_mm.iter().map(|d| fmt_num(*d)).collect();
-                format!(r#" stroke-dasharray="{}""#, vals.join(" "))
-            };
-            for p in o.cut_paths() {
+            let mut shapes = Vec::new();
+            styled_paths(o, Affine::IDENTITY, &mut shapes);
+            for (leaf, p) in shapes {
+                let fill = match patterns.get(&leaf.id).or_else(|| gradients.get(&leaf.id)) {
+                    Some(id) => format!("url(#{id})"),
+                    None => leaf.style.fill.map_or("none".to_string(), Rgba::to_hex),
+                };
+                let rule = if leaf.fill_rule() == FillRule::EvenOdd { r#" fill-rule="evenodd""# } else { "" };
+                let stroke = if leaf.style.stroke.a == 0 { "none".to_string() } else { leaf.style.stroke.to_hex() };
+                let dash = if leaf.style.dash_mm.is_empty() {
+                    String::new()
+                } else {
+                    let vals: Vec<String> = leaf.style.dash_mm.iter().map(|d| fmt_num(*d)).collect();
+                    format!(r#" stroke-dasharray="{}""#, vals.join(" "))
+                };
                 let _ = writeln!(
                     s,
                     r#"<path data-name="{}" d="{}" fill="{}"{} stroke="{}" stroke-width="{}"{dash}/>"#,
-                    esc(&o.name),
+                    esc(&leaf.name),
                     path_data(&p),
                     fill,
                     rule,
                     stroke,
-                    fmt_num(o.style.stroke_width_mm)
+                    fmt_num(leaf.style.stroke_width_mm)
                 );
             }
         }
@@ -426,6 +452,62 @@ mod tests {
         let b = im.bounds().unwrap();
         assert!((b.x0 - 30.0).abs() < 1e-3 && (b.y0 - 50.0).abs() < 1e-3 && (b.width() - 40.0).abs() < 1e-3, "{b:?}");
         assert!(im.cut_paths().is_empty());
+    }
+
+    #[test]
+    fn every_layer_exports_as_its_own_group_with_explicit_paints() {
+        use ss_doc::{Layer, Style};
+
+        let mut doc = Document::default();
+        let base = doc.default_layer();
+        let red = Layer { color: Rgba::rgb(200, 30, 30), ..Layer::new("Layer — Red & <Rose>") };
+        let red_id = red.id;
+        doc.layers.push(red);
+        let mut ring = ss_geom::Rect::new(0.0, 0.0, 30.0, 30.0).to_path(0.0);
+        ring.extend(ss_geom::Rect::new(10.0, 10.0, 20.0, 20.0).to_path(0.0));
+        let mut petal = Object::path("Petal", red_id, ring);
+        petal.style = Style::paper(Rgba::rgb(200, 30, 30));
+        let mut backing = Object::path("Backing", base, ss_geom::Rect::new(-5.0, -5.0, 35.0, 35.0).to_path(0.0));
+        backing.style = Style::paper(Rgba::rgb(56, 56, 66));
+        // Lower in the stack than the red layer, though that layer was created first.
+        doc.objects.push(backing);
+        doc.objects.push(petal);
+        // Off the mat entirely, and on a layer the document no longer has.
+        let mut stray = Object::path("Stray", Layer::new("gone").id, ss_geom::Rect::new(900.0, 900.0, 910.0, 910.0).to_path(0.0));
+        stray.style = Style::paper(Rgba::rgb(0, 128, 0));
+        doc.objects.push(stray);
+        let svg = export(&doc);
+
+        let layer_ids: Vec<&str> = svg.lines().filter_map(|l| l.strip_prefix("<g id=\"")).filter_map(|l| l.split('"').next()).collect();
+        assert_eq!(layer_ids, ["Layer 1", "Layer — Red &amp; &lt;Rose&gt;", "Unassigned Layer"], "{svg}");
+        assert_eq!(svg.matches("<path ").count(), 3);
+        assert!(svg.contains(r##"data-name="Petal""##) && svg.contains(r##"fill="#c81e1e" fill-rule="evenodd" stroke="##));
+        assert!(svg.contains(r##"data-name="Stray""##) && svg.contains(r##"fill="#008000""##));
+        assert!(svg.contains(r##"data-name="Backing""##) && svg.contains(r##"fill="#383842""##));
+
+        let back = import(svg.as_bytes(), &SvgImportOptions::default()).unwrap();
+        assert_eq!(back.objects.len(), 3);
+        let petal = back.objects.iter().find(|o| o.style.fill == Some(Rgba::rgb(200, 30, 30))).unwrap();
+        assert_eq!(petal.style.fill, Some(Rgba::rgb(200, 30, 30)));
+        assert_eq!(ss_geom::ops::subpaths(&petal.page_paths()[0]).len(), 2, "the hole survives");
+    }
+
+    #[test]
+    fn grouped_pieces_keep_their_own_paper_colours() {
+        use ss_doc::Style;
+
+        let mut doc = Document::default();
+        let l = doc.default_layer();
+        let mut a = Object::path("A", l, ss_geom::Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.0));
+        a.style = Style::paper(Rgba::rgb(255, 0, 0));
+        let mut b = Object::path("B", l, ss_geom::Rect::new(20.0, 0.0, 30.0, 10.0).to_path(0.0));
+        b.style = Style::paper(Rgba::rgb(0, 0, 255));
+        let mut g = Object::path("Group", l, ss_geom::BezPath::new());
+        g.kind = ss_doc::ObjectKind::Group { children: vec![a, b] };
+        doc.objects.push(g);
+        let svg = export(&doc);
+        assert!(svg.contains(r##"data-name="A" d="M0 0 L10 0 L10 10 L0 10 Z" fill="#ff0000""##), "{svg}");
+        assert!(svg.contains(r##"data-name="B""##) && svg.contains(r##"fill="#0000ff""##));
     }
 
     #[test]

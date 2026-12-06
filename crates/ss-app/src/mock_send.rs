@@ -10,7 +10,9 @@ use ss_device::{
     spawn_cut_job,
 };
 use ss_doc::{CutAction, Editor, Object, ObjectKind, Rgba};
-use ss_geom::{BezPath, Point, Vec2};
+use ss_geom::boolean;
+use ss_geom::fit::FitOptions;
+use ss_geom::{BezPath, FillRule, Point, Vec2, ops};
 use ss_gpgl::{DetectedTool, EndAction, Job, JobSettings, JobStage, OffMedia, Protocol, Registration, Tool, ToolSettings};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -34,9 +36,9 @@ impl Mode {
     fn label(self) -> &'static str {
         match self {
             Self::Simple => "Simple",
-            Self::Line => "Line Color",
-            Self::Fill => "Fill Color",
-            Self::Layer => "Layer",
+            Self::Line => "By Line Color",
+            Self::Fill => "By Fill Color",
+            Self::Layer => "By Layer",
         }
     }
 }
@@ -83,19 +85,41 @@ const MATERIALS: &[Material] = &[
     Material { name: "Stamp Material", force: 18, speed: 1, passes: 1, blade_depth: 0.9 },
 ];
 
+/// Cutter conditions that can differ per colour or layer group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Condition {
+    force: u32,
+    speed: u32,
+    passes: u32,
+    blade_depth: f64,
+}
+
+impl From<Material> for Condition {
+    fn from(m: Material) -> Self {
+        Self { force: m.force, speed: m.speed, passes: m.passes, blade_depth: m.blade_depth }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct GroupSettings {
     enabled: bool,
     action: CutAction,
     tool: usize,
     pause_after: bool,
+    /// Union the overlapping shapes of this group before cutting (By Fill Color only).
+    auto_weld: bool,
+    /// Overrides the material's conditions for this group only.
+    condition: Option<Condition>,
 }
 
 impl Default for GroupSettings {
     fn default() -> Self {
-        Self { enabled: true, action: CutAction::Cut, tool: 1, pause_after: false }
+        Self { enabled: true, action: CutAction::Cut, tool: 1, pause_after: false, auto_weld: false, condition: None }
     }
 }
+
+/// Group label for shapes without a fill in By Fill Color mode.
+const NO_FILL_GROUP: &str = "No Fill / Unfilled";
 
 struct Running {
     handle: JobHandle,
@@ -184,7 +208,7 @@ fn object_group_key(editor: &Editor, object: &Object, mode: Mode) -> (String, Op
     match mode {
         Mode::Line => (object.style.stroke.to_hex(), Some(object.style.stroke)),
         Mode::Fill => (
-            object.style.fill.map_or_else(|| "No fill".into(), |color| color.to_hex()),
+            object.style.fill.map_or_else(|| NO_FILL_GROUP.into(), |color| color.to_hex()),
             object.style.fill,
         ),
         Mode::Layer => (
@@ -203,6 +227,18 @@ fn groups(editor: &Editor, mode: Mode) -> BTreeMap<String, (Option<Rgba>, usize)
         entry.1 += 1;
     }
     groups
+}
+
+/// Unions the overlapping shapes of one fill-colour group so the cutter traces each merged
+/// outline once. Groups of a single shape are returned unchanged.
+fn weld_group(members: &[&Object], tolerance: f64) -> Vec<BezPath> {
+    let shapes: Vec<BezPath> = members.iter().map(|o| ops::combine(&o.cut_paths())).filter(|p| !p.elements().is_empty()).collect();
+    if shapes.len() < 2 {
+        return shapes;
+    }
+    let polys = boolean::weld(&shapes, FillRule::EvenOdd, tolerance);
+    let welded = boolean::polygons_to_path(&polys, Some(FitOptions::default()));
+    if welded.elements().is_empty() { shapes } else { vec![welded] }
 }
 
 fn color_swatch(ui: &mut Ui, color: Option<Rgba>) {
@@ -245,16 +281,20 @@ impl MockSendPanel {
     }
 
     fn tool_settings(&self, action: CutAction, holder: usize) -> ToolSettings {
+        self.tool_settings_with(self.condition.into(), action, holder)
+    }
+
+    fn tool_settings_with(&self, condition: Condition, action: CutAction, holder: usize) -> ToolSettings {
         let pen = action == CutAction::Sketch;
-        let depth = ((self.condition.blade_depth * 10.0).round() as u32).clamp(1, 9);
+        let depth = ((condition.blade_depth * 10.0).round() as u32).clamp(1, 9);
         let manual_blade_on_era3 = self.protocol() == Protocol::Era3
             && holder == 1
             && self.usb_probe.as_ref().and_then(|p| p.tool1.as_ref()) == Some(&DetectedTool::ManualBlade);
         ToolSettings {
             tool: if pen { Tool::Pen } else { Tool::Blade },
-            force: self.condition.force.clamp(1, 33),
-            speed: self.condition.speed.clamp(1, 10),
-            passes: self.condition.passes.clamp(1, 5),
+            force: condition.force.clamp(1, 33),
+            speed: condition.speed.clamp(1, 10),
+            passes: condition.passes.clamp(1, 5),
             blade_offset: if pen { 0 } else { 18 },
             overcut_mm: if !pen && self.overcut { 0.2 } else { 0.0 },
             tool_holder: Some(u8::try_from(holder.clamp(1, 2)).unwrap_or(1)),
@@ -326,18 +366,24 @@ impl MockSendPanel {
             if !settings.enabled || settings.action == CutAction::NoCut {
                 continue;
             }
-            let raw: Vec<BezPath> = editor
+            let members: Vec<&Object> = editor
                 .doc
                 .visible_objects()
                 .filter(|o| !matches!(o.kind, ObjectKind::Image(_)))
                 .filter(|o| object_group_key(editor, o, self.mode).0 == key)
-                .flat_map(|o| o.cut_paths())
                 .collect();
+            let filled = !members.is_empty() && members.iter().all(|o| o.style.fill.is_some());
+            let raw: Vec<BezPath> = if settings.auto_weld && self.mode == Mode::Fill && filled {
+                weld_group(&members, editor.tolerance.max(0.005))
+            } else {
+                members.iter().flat_map(|o| o.cut_paths()).collect()
+            };
             let paths = if settings.action == CutAction::CutEdge { ss_gpgl::cut_edge_paths(&raw) } else { raw };
             if !paths.is_empty() {
+                let condition = settings.condition.unwrap_or_else(|| self.condition.into());
                 stages.push(JobStage {
                     paths,
-                    tool: self.tool_settings(settings.action, settings.tool),
+                    tool: self.tool_settings_with(condition, settings.action, settings.tool),
                     perforation: (settings.action == CutAction::Perforate).then_some(ss_gpgl::Perforation { cut_mm: 2.0, gap_mm: 1.0 }),
                     pause_after: settings.pause_after,
                 });
@@ -553,6 +599,8 @@ impl MockSendPanel {
     pub fn ui(&mut self, ui: &mut Ui, editor: &Editor, status: &mut String) {
         let busy = self.running.is_some();
         ui.add_enabled_ui(!busy, |ui| {
+            self.cut_mode_ui(ui);
+            ui.separator();
             self.step_tabs(ui);
             ui.separator();
             match self.step {
@@ -574,6 +622,16 @@ impl MockSendPanel {
         if let Some(sum) = &self.last_summary {
             ui.weak(sum);
         }
+    }
+
+    /// How the design is split into cutting passes. Shown above every step of the wizard.
+    fn cut_mode_ui(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Cut Mode:");
+            for mode in [Mode::Simple, Mode::Line, Mode::Fill, Mode::Layer] {
+                ui.selectable_value(&mut self.mode, mode, mode.label());
+            }
+        });
     }
 
     fn step_tabs(&mut self, ui: &mut Ui) {
@@ -662,13 +720,6 @@ impl MockSendPanel {
     }
 
     fn action_ui(&mut self, ui: &mut Ui, editor: &Editor) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Action by:");
-            for mode in [Mode::Simple, Mode::Line, Mode::Fill, Mode::Layer] {
-                ui.selectable_value(&mut self.mode, mode, mode.label());
-            }
-        });
-        ui.separator();
         ui.label("Select what action would you like to perform:");
         if self.mode == Mode::Simple {
             ui.horizontal_wrapped(|ui| {
@@ -681,7 +732,7 @@ impl MockSendPanel {
         } else {
             self.action_groups_ui(ui, editor);
         }
-        ui.weak("Right-click a row to add/remove a pause between colors/layers");
+        ui.weak("Tick Pause after on a group to stop between sheets of cardstock.");
         self.condition_ui(ui);
         self.navigation(ui, true, true);
     }
@@ -697,19 +748,14 @@ impl MockSendPanel {
             ui.weak("No visible vector objects.");
             return;
         }
+        let global: Condition = self.condition.into();
         let mut swap: Option<(usize, usize)> = None;
-        egui::ScrollArea::vertical().id_salt("v5-action-groups").max_height(160.0).show(ui, |ui| {
-            egui::Grid::new("v5-action-grid").num_columns(5).spacing([5.0, 5.0]).show(ui, |ui| {
-                ui.weak("Order");
-                ui.weak("On");
-                ui.weak("Group");
-                ui.weak("Action");
-                ui.weak("Tool");
-                ui.end_row();
-                let len = order.len();
-                for (idx, key) in order.iter().enumerate() {
-                    let Some(&(color, count)) = groups.get(key) else { continue };
-                    let settings = self.groups.entry((mode, key.clone())).or_default();
+        egui::ScrollArea::vertical().id_salt("v5-action-groups").max_height(320.0).show(ui, |ui| {
+            let len = order.len();
+            for (idx, key) in order.iter().enumerate() {
+                let Some(&(color, count)) = groups.get(key) else { continue };
+                let settings = self.groups.entry((mode, key.clone())).or_default();
+                ui.group(|ui| {
                     ui.horizontal(|ui| {
                         if ui.add_enabled(idx > 0, egui::Button::new("▲").small()).clicked() {
                             swap = Some((idx, idx - 1));
@@ -717,39 +763,58 @@ impl MockSendPanel {
                         if ui.add_enabled(idx + 1 < len, egui::Button::new("▼").small()).clicked() {
                             swap = Some((idx, idx + 1));
                         }
-                    });
-                    ui.checkbox(&mut settings.enabled, "");
-                    let label = if settings.pause_after {
-                        format!("{key} ({count}) ⏸")
-                    } else {
-                        format!("{key} ({count})")
-                    };
-                    let row_resp = ui.horizontal(|ui| {
+                        ui.checkbox(&mut settings.enabled, "Cut").on_hover_text("Turn this group off to leave it out of the job");
                         color_swatch(ui, color);
-                        ui.label(label)
-                    });
-                    row_resp.inner.context_menu(|ui| {
-                        let text = if settings.pause_after { "Remove pause after" } else { "Add pause after" };
-                        if ui.button(text).clicked() {
-                            settings.pause_after = !settings.pause_after;
-                            ui.close();
+                        let pieces = if count == 1 { "piece" } else { "pieces" };
+                        ui.label(format!("{key} ({count} {pieces})"));
+                        if settings.pause_after {
+                            ui.label("⏸");
                         }
                     });
-                    egui::ComboBox::from_id_salt(("v5-group-action", mode, key))
-                        .selected_text(cut_action_label(settings.action))
-                        .width(72.0)
-                        .show_ui(ui, |ui| {
-                            for action in [CutAction::Cut, CutAction::CutEdge, CutAction::Perforate, CutAction::Sketch, CutAction::NoCut] {
-                                ui.selectable_value(&mut settings.action, action, cut_action_label(action));
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt(("v5-group-action", mode, key))
+                            .selected_text(cut_action_label(settings.action))
+                            .width(72.0)
+                            .show_ui(ui, |ui| {
+                                for action in [CutAction::Cut, CutAction::CutEdge, CutAction::Perforate, CutAction::Sketch, CutAction::NoCut] {
+                                    ui.selectable_value(&mut settings.action, action, cut_action_label(action));
+                                }
+                            });
+                        ui.radio_value(&mut settings.tool, 1, "Tool 1");
+                        ui.radio_value(&mut settings.tool, 2, "Tool 2");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if mode == Mode::Fill && color.is_some() {
+                            ui.checkbox(&mut settings.auto_weld, "Auto-Weld")
+                                .on_hover_text("Merge overlapping pieces of this colour into one outline before cutting");
+                        }
+                        ui.checkbox(&mut settings.pause_after, "Pause after")
+                            .on_hover_text("Stop here so you can load the next sheet of cardstock");
+                    });
+                    egui::CollapsingHeader::new(if settings.condition.is_some() { "Cutting settings (custom)" } else { "Cutting settings" })
+                        .id_salt(("v5-group-condition", mode, key))
+                        .show(ui, |ui| {
+                            let mut c = settings.condition.unwrap_or(global);
+                            let mut changed = false;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Force");
+                                changed |= ui.add(egui::DragValue::new(&mut c.force).range(2..=33)).changed();
+                                ui.label("Speed");
+                                changed |= ui.add(egui::DragValue::new(&mut c.speed).range(1..=10)).changed();
+                                ui.label("Passes");
+                                changed |= ui.add(egui::DragValue::new(&mut c.passes).range(1..=5)).changed();
+                                ui.label("Blade Depth");
+                                changed |= ui.add(egui::DragValue::new(&mut c.blade_depth).speed(0.1).range(0.1..=0.9).fixed_decimals(1)).changed();
+                            });
+                            if changed {
+                                settings.condition = Some(c);
+                            }
+                            if settings.condition.is_some() && ui.small_button("Use material settings").clicked() {
+                                settings.condition = None;
                             }
                         });
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut settings.tool, 1, "1");
-                        ui.radio_value(&mut settings.tool, 2, "2");
-                    });
-                    ui.end_row();
-                }
-            });
+                });
+            }
         });
         if let Some((a, b)) = swap
             && let Some(list) = self.group_order.get_mut(&mode)
@@ -1037,11 +1102,11 @@ mod tests {
         let mut panel = MockSendPanel::default();
         panel.groups.insert(
             (Mode::Line, Rgba::RED.to_hex()),
-            GroupSettings { enabled: true, action: CutAction::Cut, tool: 1, pause_after: true },
+            GroupSettings { pause_after: true, ..GroupSettings::default() },
         );
         panel.groups.insert(
             (Mode::Line, Rgba::rgb(0, 0, 255).to_hex()),
-            GroupSettings { enabled: true, action: CutAction::Sketch, tool: 2, pause_after: false },
+            GroupSettings { action: CutAction::Sketch, tool: 2, ..GroupSettings::default() },
         );
         panel.group_order.insert(Mode::Line, vec![Rgba::RED.to_hex(), Rgba::rgb(0, 0, 255).to_hex()]);
 
@@ -1052,6 +1117,73 @@ mod tests {
         assert_eq!(sim.tool_holder, Some(2));
         assert_eq!(sim.blade_depth, Some(3));
         assert_eq!(sim.homes, 2);
+    }
+
+    fn filled_square(editor: &mut Editor, x: f64, y: f64, fill: Option<Rgba>) {
+        let layer = editor.doc.default_layer();
+        let mut o = Object::path("Piece", layer, Rect::new(x, y, x + 20.0, y + 20.0).to_path(0.0));
+        o.style.fill = fill;
+        editor.add(o);
+    }
+
+    #[test]
+    fn by_fill_color_groups_weld_overlaps_and_use_per_group_conditions() {
+        let (red, blue) = (Rgba::rgb(200, 30, 30), Rgba::rgb(20, 60, 200));
+        let mut editor = Editor::new(Document::default());
+        filled_square(&mut editor, 10.0, 10.0, Some(red));
+        filled_square(&mut editor, 20.0, 10.0, Some(red)); // overlaps the first red piece
+        filled_square(&mut editor, 100.0, 10.0, Some(blue));
+        filled_square(&mut editor, 150.0, 10.0, None);
+
+        let mut panel = MockSendPanel { mode: Mode::Fill, ..MockSendPanel::default() };
+        let found = groups(&editor, Mode::Fill);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[&red.to_hex()].1, 2);
+        assert_eq!(found[NO_FILL_GROUP], (None, 1));
+
+        // Defaults: every group is cut, each piece separately.
+        let stages = panel.build_stages(&editor);
+        assert_eq!(stages.iter().map(|s| s.paths.len()).sum::<usize>(), 4);
+
+        let red_key = (Mode::Fill, red.to_hex());
+        panel.groups.insert(red_key.clone(), GroupSettings { auto_weld: true, pause_after: true, ..GroupSettings::default() });
+        panel.groups.insert(
+            (Mode::Fill, blue.to_hex()),
+            GroupSettings { condition: Some(Condition { force: 7, speed: 2, passes: 2, blade_depth: 0.8 }), ..GroupSettings::default() },
+        );
+        panel.groups.insert((Mode::Fill, NO_FILL_GROUP.into()), GroupSettings { enabled: false, ..GroupSettings::default() });
+        panel.group_order.insert(Mode::Fill, vec![blue.to_hex(), red.to_hex(), NO_FILL_GROUP.into()]);
+
+        let stages = panel.build_stages(&editor);
+        assert_eq!(stages.len(), 2, "the unfilled group is switched off");
+        let (blue_stage, red_stage) = (&stages[0], &stages[1]);
+        assert_eq!(blue_stage.paths.len(), 1);
+        assert_eq!((blue_stage.tool.force, blue_stage.tool.speed, blue_stage.tool.passes, blue_stage.tool.blade_depth), (7, 2, 2, Some(8)));
+        assert!(!blue_stage.pause_after);
+        assert_eq!(red_stage.paths.len(), 1, "two overlapping red pieces weld into one outline");
+        assert!(red_stage.pause_after);
+        assert_eq!((red_stage.tool.force, red_stage.tool.speed), (20, 4), "other groups keep the material settings");
+        let merged = ss_geom::Shape::bounding_box(&red_stage.paths[0]);
+        assert!((merged.x0 - 10.0).abs() < 0.05 && (merged.x1 - 40.0).abs() < 0.05, "{merged:?}");
+
+        // Welding is a cut-time operation: the document is untouched, and the job still encodes.
+        assert_eq!(editor.doc.objects.len(), 4);
+        let job = panel.build_job(&editor).unwrap();
+        let sim = ss_gpgl::simulate(&job.bytes);
+        assert!(sim.errors.is_empty());
+        assert_eq!(sim.strokes.len(), 3, "blue cuts twice (2 passes) and the welded red once");
+
+        // Auto-weld never merges separate pieces that do not touch, and only applies by fill colour.
+        panel.groups.insert((Mode::Fill, blue.to_hex()), GroupSettings { auto_weld: true, ..GroupSettings::default() });
+        assert_eq!(panel.build_stages(&editor)[0].paths.len(), 1);
+        panel.mode = Mode::Line;
+        assert_eq!(panel.build_stages(&editor).iter().map(|s| s.paths.len()).sum::<usize>(), 4, "line mode ignores fill groups");
+    }
+
+    #[test]
+    fn cut_mode_labels_cover_simple_line_fill_and_layer() {
+        let labels: Vec<_> = [Mode::Simple, Mode::Line, Mode::Fill, Mode::Layer].map(Mode::label).into();
+        assert_eq!(labels, ["Simple", "By Line Color", "By Fill Color", "By Layer"]);
     }
 
     #[test]

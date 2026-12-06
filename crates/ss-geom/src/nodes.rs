@@ -205,13 +205,20 @@ impl NodePath {
         }
     }
 
-    /// Deletes a node; its neighbours are joined by a straight line.
+    /// Deletes a node; its neighbours are joined by a straight line. Deleting a point of a
+    /// triangle (or two-point line) that is one of several subpaths removes that whole subpath, so
+    /// a hole in a compound path can be deleted point by point.
     pub fn delete_node(&mut self, id: NodeId) -> Result<(), &'static str> {
+        let several = self.subs.len() > 1;
         let Some(s) = self.subs.get_mut(id.sub) else { return Err("No such point") };
         let n = s.nodes.len();
         let min = if s.closed { 4 } else { 3 };
         if id.index >= n {
             return Err("No such point");
+        }
+        if n < min && several {
+            self.subs.remove(id.sub);
+            return Ok(());
         }
         if n < min {
             return Err(if s.closed {
@@ -524,6 +531,27 @@ mod tests {
         open.delete_node(NodeId { sub: 0, index: 1 }).unwrap();
         assert_eq!(open.subs[0].nodes.len(), 2);
         assert!(open.delete_node(NodeId { sub: 0, index: 0 }).is_err());
+    }
+
+    #[test]
+    fn deleting_a_triangular_hole_point_removes_the_whole_hole() {
+        let mut bp = square();
+        let mut hole = BezPath::new();
+        hole.move_to((2.0, 2.0));
+        hole.line_to((6.0, 2.0));
+        hole.line_to((4.0, 6.0));
+        hole.close_path();
+        for el in hole.elements() {
+            bp.push(*el);
+        }
+        let mut np = NodePath::from_bez(&bp);
+        assert_eq!(np.subs.len(), 2);
+        np.delete_node(NodeId { sub: 1, index: 1 }).unwrap();
+        assert_eq!(np.subs.len(), 1, "the three-point hole is removed, not an error");
+        assert_eq!(np.subs[0].nodes.len(), 4);
+        // The lone outline still refuses to collapse.
+        np.delete_node(NodeId { sub: 0, index: 0 }).unwrap();
+        assert!(np.delete_node(NodeId { sub: 0, index: 0 }).is_err());
     }
 
     #[test]

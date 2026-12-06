@@ -410,10 +410,12 @@ impl Canvas {
     /// could not be deleted), so the caller does not delete the whole object instead.
     pub fn delete_selected_node(&mut self, editor: &mut Editor, status: &mut String) -> bool {
         let Some((id, node)) = self.valid_node(editor) else { return false };
+        let subs_before = editor.path_nodes(id).map_or(0, |np| np.subs.len());
         match editor.delete_path_node(id, node) {
             Ok(()) => {
                 self.selected_node = None;
-                *status = "Deleted point".into();
+                let subs_after = editor.path_nodes(id).map_or(0, |np| np.subs.len());
+                *status = if subs_after < subs_before { "Deleted the hole (its last points were removed)" } else { "Deleted point" }.into();
             }
             Err(e) => *status = e.to_string(),
         }
@@ -643,14 +645,14 @@ impl Canvas {
                 if !c.bbox.is_some_and(|b| b.inflate(tol, tol).contains(p)) {
                     return false;
                 }
-                c.lines.iter().any(|l| {
+                let on_outline = c.lines.iter().any(|l| {
                     let n = l.points.len();
                     let segs = if l.closed { n } else { n - 1 };
                     (0..segs).any(|i| seg_distance(p, l.points[i], l.points[(i + 1) % n]) <= tol)
-                        // Closed outlines count as solid even without a fill, so unfilled
-                        // cut shapes can be grabbed and dragged from the inside.
-                        || (l.closed && inside(p, &l.points))
-                })
+                });
+                // Closed outlines count as solid even without a fill, so unfilled cut shapes can be
+                // grabbed from the inside. Even-odd parity keeps a compound path's holes empty.
+                on_outline || c.lines.iter().filter(|l| l.closed && inside(p, &l.points)).count() % 2 == 1
             })
             .map(|o| o.id)
     }
@@ -1713,7 +1715,7 @@ impl Canvas {
 fn context_menu(ui: &mut egui::Ui, editor: &Editor, actions: &mut Vec<Action>) {
     let any = !editor.selection.is_empty();
     let many = editor.selection.len() >= 2;
-    let items: [(&str, Action, bool); 10] = [
+    let items: [(&str, Action, bool); 12] = [
         ("Cut", Action::Cut, any),
         ("Copy", Action::Copy, any),
         ("Paste", Action::Paste, true),
@@ -1722,6 +1724,8 @@ fn context_menu(ui: &mut egui::Ui, editor: &Editor, actions: &mut Vec<Action>) {
         ("Group", Action::Group, many),
         ("Ungroup", Action::Ungroup, any),
         ("Weld", Action::Weld, many),
+        ("Make Compound Path", Action::MakeCompound, many),
+        ("Release Compound Path", Action::ReleaseCompound, any),
         ("Bring to front", Action::Reorder { front: true, all: true }, any),
         ("Send to back", Action::Reorder { front: false, all: true }, any),
     ];

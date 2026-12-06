@@ -334,8 +334,17 @@ impl Editor {
         self.apply("Make Compound Path", |d, sel| Self::replace_selection_with(d, sel, "Compound Path", path))
     }
 
+    /// Splits every selected multi-subpath path into one path object per subpath, on the same
+    /// layer with the same style and cut settings.
     pub fn release_compound(&mut self) -> Result<(), EditError> {
         self.require(1)?;
+        let compound = self
+            .selected()
+            .iter()
+            .any(|o| matches!(o.kind, ObjectKind::Path { .. }) && o.page_paths().iter().map(|p| ops::subpaths(p).len()).sum::<usize>() > 1);
+        if !compound {
+            return Err(EditError::NotApplicable("Select a compound path with more than one piece"));
+        }
         self.apply("Release Compound Path", |d, sel| {
             let mut out = Vec::new();
             let mut new_sel = Vec::new();
@@ -664,6 +673,35 @@ mod tests {
         assert_eq!(back.page, ed.doc.page);
         let (a, b) = (back.bounds().unwrap(), ed.doc.bounds().unwrap());
         assert!((a.x0 - b.x0).abs() < 1e-6 && (a.y1 - b.y1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compound_paths_keep_style_and_layer_and_undo_as_one_step() {
+        let mut ed = Editor::new(Document::default());
+        let l = ed.doc.default_layer();
+        let outer = ed.add(Object::path("Outer", l, Rect::new(0.0, 0.0, 40.0, 40.0).to_path(0.0)));
+        let hole = ed.add(Object::path("Hole", l, Rect::new(10.0, 10.0, 20.0, 20.0).to_path(0.0)));
+        ed.doc.find_mut(outer).unwrap().style = Style::paper(Rgba::rgb(10, 120, 200));
+
+        // Release on a single plain path is refused rather than silently duplicating it.
+        ed.select_only(outer);
+        assert!(ed.release_compound().is_err());
+
+        ed.selection = vec![outer, hole];
+        let comp = ed.make_compound().unwrap();
+        assert_eq!(ed.doc.objects.len(), 1);
+        let c = ed.doc.find(comp).unwrap();
+        assert_eq!(c.style.fill, Some(Rgba::rgb(10, 120, 200)));
+        assert!(matches!(&c.kind, ObjectKind::Path { fill_rule: FillRule::EvenOdd, .. }), "holes need even-odd filling");
+
+        ed.release_compound().unwrap();
+        assert_eq!(ed.doc.objects.len(), 2);
+        assert_eq!(ed.selection.len(), 2);
+        assert!(ed.doc.objects.iter().all(|o| o.layer == l && o.style.fill == Some(Rgba::rgb(10, 120, 200))));
+        assert_eq!(ed.undo().as_deref(), Some("Release Compound Path"));
+        assert_eq!(ed.doc.objects.len(), 1);
+        assert_eq!(ed.undo().as_deref(), Some("Make Compound Path"));
+        assert_eq!(ed.doc.objects.len(), 2);
     }
 
     #[test]

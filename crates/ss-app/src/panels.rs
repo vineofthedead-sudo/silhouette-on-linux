@@ -266,6 +266,8 @@ pub fn properties(ui: &mut Ui, editor: &mut Editor, bounds: Option<Rect>, unit: 
             ("Group", Action::Group, many),
             ("Ungroup", Action::Ungroup, true),
             ("Weld", Action::Weld, many),
+            ("Make Compound", Action::MakeCompound, many),
+            ("Release Compound", Action::ReleaseCompound, true),
             ("Subtract", Action::Subtract, many),
             ("Intersect", Action::Intersect, many),
             ("Offset…", Action::OffsetDialog, true),

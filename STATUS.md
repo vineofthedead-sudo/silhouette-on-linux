@@ -1,7 +1,8 @@
 # Project Status
 
-A snapshot of what has been verified and how. Last updated with paper-piecing
-Extract to Layer, white-background knockout and multi-tab documents.
+A snapshot of what has been verified and how. Last updated with the
+non-destructive Outer Base, compound-path tools, cross-tab clipboard, per-layer SVG
+export and the By Fill Color Send mode.
 
 ## Summary
 
@@ -12,6 +13,8 @@ Extract to Layer, white-background knockout and multi-tab documents.
 | Text tool | Working | `ss-text` unit tests; created, edited and restyled in the GUI |
 | Images, background, Auto-Trace | Working | Real-file tests (612 placed images in 137 files); Gaussian pre-smoothed (`Scale`) sub-pixel Marching Squares, `Trace & Detach`, Magic Wand (`W`), interactive `Crop Image`, and non-destructive `Extract to Layer` (`consumed_mask`) tested in `ss-geom` and `ss-doc` |
 | Paper-piecing Extract to Layer | Working | `Style::paper` fills (opaque sampled colour + 0.55× darker outline), `ExtractTarget::{NewLayer, Append}`, source pinned to back, base layer under earlier layers, `Editor::knockout_background` + `ss_geom::trace::exterior_background_mask`; unit-tested in `ss-geom`, `ss-doc`, `ss-app` (`trace_panel` tests) |
+| Compound paths & hole editing | Working | `Make Compound Path` (`Ctrl+E`) / `Release Compound Path` (`Ctrl+Shift+E`) from the Object menu, right-click menu and Properties; deleting a point of a 3-point hole removes the hole; unit-tested in `ss-geom` and `ss-doc` |
+| Cross-tab clipboard, per-layer SVG | Working | `Workspace` clipboard keeps geometry, paints, cut action and layer name across tabs; SVG export writes one `<g id="layer">` per layer with explicit `fill`/`stroke`; unit-tested in `ss-app` and `ss-formats` |
 | Multi-tab documents | Working | `ss-app::workspace` (`Workspace`, `DocumentTab`): per-tab editor, paths, viewport and mat; open-into-tab / replace blank Untitled; dirty close and quit prompts; unit-tested without a display |
 | `.studio3` / `.studio` reading | Stable | 178 real-world and 39 stock files parsed; gradients, patterns, strokes, and thumbnail fidelity verified against embedded previews |
 | `.craft` read/write | Working | Round-trip tests; checked against the companion project's own code |
@@ -45,6 +48,9 @@ The right dock is a set of collapsible panels: Tool Options (contextual for Edit
 - **Auto-Trace & Iterative Layer Extraction**: traces any selected placed raster image into `kurbo::BezPath` cut contours (`ss_geom::trace::trace_rgba`), with interactive `Crop Image` (draggable amber handles), `Threshold`, `Image smoothing (Scale)` Gaussian pre-filter (`0.0–4.0 px`), `Corner smoothing`, speck-area filter, invert toggle, live canvas preview (`All lines` / `Outer edge`), `Extract to Layer` / `Extract Outer Base Layer` (creates a sampled-color layer and punches extracted pixels into the image's non-destructive `consumed_mask` with optional 1 px dilation in one undo step), `Reset Extracted Mask`, and `Trace` / `Trace Outer Edge` / `Trace & Detach`.
 
 - **Paper-piecing layers**: `Extract to Layer` / `Extract Outer Base Layer` now create opaque, colour-filled shapes with a thin darker cut outline (the layer's colour is the sampled colour). The `Paper layers` dropdown chooses `New Layer`, `Append to Active Layer` or `Append to Matching-Color Layer` (existing layer whose colour is within 24 per channel); `Shift`+Extract always appends to the active layer. The source image is moved to the back of the z-order (kept selectable so the Magic Wand keeps working) and the outer base layer slots just above it. `Knockout White Background` flood-fills near-white or transparent pixels connected to the image border into `consumed_mask` at full resolution (`White tolerance` 0–80; enclosed whites stay; one undo step); the `Auto` toggle (off by default) does this once per image when it is picked.
+- **Non-destructive Outer Base and solid pieces**: `Extract Outer Base Layer` builds the "Layer — Shadow Base" backing from the outer silhouette and no longer punches the source image (`ExtractOptions::punch = false`); only `Extract to Layer` consumes pixels. `Fill interior holes` (on by default) fills pinholes and enclosed rings inside each extracted piece using `ss_geom::trace::fill_interior_holes`, leaving holes only where another piece was already extracted; turn it off to keep eyes and rings as cut-outs. After either extract the new shape is selected and the Select tool becomes active so it can be moved immediately. The Auto-Trace preview raster now refreshes when the placed image is moved, scaled, rotated or cropped.
+- **Compound paths**: `Make Compound Path` (`Ctrl+E`) merges 2+ selected paths into one even-odd path (first object's style and layer); `Release Compound Path` (`Ctrl+Shift+E`) splits a multi-piece path into one object per subpath on the same layer with the same style, as one undo step. Both are in the Object menu, the canvas right-click menu and the Properties panel. With Edit Points, deleting any point of a three-point hole (or a two-point line) in a compound path now removes that whole subpath instead of failing. Picking inside a hole no longer selects the compound path.
+- **Clipboard and SVG layers**: Cut / Copy / Paste use a workspace-wide clipboard, so a design copied in one tab pastes into another with its geometry, fill, stroke, stroke width, cut action and layer; the layer is matched in the target by id, then by name, and created when missing (one undo step). SVG export now walks the stacking order and writes each run of same-layer objects as `<g id="Layer name">` with explicit `fill` / `stroke` / `stroke-width` on every path (group children keep their own paints); objects whose layer no longer exists go into `Unassigned Layer`, and objects off the mat are still written.
 - **Document tabs**: the tab bar sits above the canvas with the file name, `•` when unsaved, `×` to close and `+` / `Ctrl+T` for a 12 × 12 in mat (`Ctrl+N` uses the default media; `Ctrl+W` closes). Each tab keeps its own `Editor`, source/project path, active layer, mat and pan/zoom. Opened files go into a new tab, or replace a blank unmodified `Untitled` tab, and re-opening an open file just switches to it. Imported formats keep their filename stem as the default `Save` / `Export` name. Closing a dirty tab, or the window with unsaved tabs, asks "Save changes to '<name>' before closing?" with `Save`, `Don't Save` and `Cancel` (one prompt per dirty tab when quitting).
 - **Page Setup**: cutting mat selection (None, Cameo 12 × 12, Cameo 12 × 24,
   Portrait 8 × 12, Cameo Plus 15 × 15, Cameo Pro 24 × 24, Curio 8.5 × 6, Curio 8.5 × 12;
@@ -55,11 +61,16 @@ The right dock is a set of collapsible panels: Tool Options (contextual for Edit
 - **Send (Virtual Cutter, Tool Path Preview & `.gpgl` Export)**: 3-step wizard workflow (Material (1) → Action (2) → Send (3)) wired to `ss_gpgl::JobSettings` and `ss_gpgl::encode_stages`:
   - **Material (1)**: Material type dropdown (Cardstock default), user-defined
     material creation ("Add new material type"), and forward navigation.
-  - **Action (2)**: Simple, Line Color, Fill Color, and Layer tabs. Simple controls
-    cut styles (No Cut, Cut, Cut Edge, Sketch). Line, Fill, and Layer display ordered
-    action tables with row reordering (`▲`/`▼`), On/Off toggles, color swatches,
-    action dropdowns (Cut, Cut Edge, Sketch, No Cut), Tool 1 / Tool 2 holder
-    assignments, and right-click pause insertion between stages (`H`). Includes
+  - **Cut Mode** (top of the Send panel, visible on every step): Simple, By Line
+    Color, By Fill Color, By Layer.
+  - **Action (2)**: Simple controls cut styles (No Cut, Cut, Cut Edge, Sketch). The
+    grouped modes list ordered groups with row reordering (`▲`/`▼`), a **Cut** on/off
+    checkbox, colour swatch, piece count, action dropdown (Cut, Cut Edge, Perforate,
+    Sketch, No Cut), Tool 1 / Tool 2 holder, a **Pause after** checkbox for swapping
+    cardstock between stages, and per-group **Force / Speed / Passes / Blade Depth**
+    overrides (falling back to the material). By Fill Color also has a **No Fill /
+    Unfilled** group and a per-colour **Auto-Weld** that unions overlapping pieces of
+    that colour before GPGL encoding (the document is not changed). Includes
     Cameo condition limits from `condition.csv` (force 2–33, speed 1–10, passes
     1–2, blade depth 0.1–0.9 emitted as `TC`), Line Segment Overcut toggle, and
     restore defaults.
@@ -79,7 +90,7 @@ The right dock is a set of collapsible panels: Tool Options (contextual for Edit
   from ~6.6 GB to ~655 MB. `ss-device` was excluded during UI work so no live USB
   enumeration runs.
 - `cargo clippy --workspace --all-targets -- -D warnings`: no warnings.
-- Headless GUI smoke launch under `xvfb-run` with an SVG argument ran 10 s without a panic; tab clicks, the close prompt and the paper-layer look were not exercised in a live window (see the QA checklist).
+- Headless GUI smoke launch under `xvfb-run` (isolated XDG dirs) ran 12 s until the timeout without a panic; the new Cut Mode row, compound menu items, Fill-holes checkbox, Select-tool switch and cross-tab paste were exercised by unit tests only, not clicked in a live window (see the QA checklist).
 - Real-file tests read the stock files from `SS_STOCK_DIR` and the extra
   fixtures from `SS_FIXTURES_DIR`; they skip themselves when the folders are
   absent.

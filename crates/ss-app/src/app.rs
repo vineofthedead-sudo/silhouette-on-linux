@@ -110,7 +110,6 @@ pub struct StudioApp {
     send: MockSendPanel,
     trace: TracePanel,
     status: String,
-    clipboard: Vec<Object>,
     allow_close: bool,
     offset: Option<OffsetDialog>,
     text: Option<TextDialog>,
@@ -145,6 +144,8 @@ fn shortcuts() -> Vec<(KeyboardShortcut, Action)> {
         (shortcut(cs, Key::A), Action::SelectNone),
         (shortcut(c, Key::A), Action::SelectAll),
         (shortcut(c, Key::D), Action::Duplicate),
+        (shortcut(cs, Key::E), Action::ReleaseCompound),
+        (shortcut(c, Key::E), Action::MakeCompound),
         (shortcut(cs, Key::G), Action::Ungroup),
         (shortcut(c, Key::G), Action::Group),
         (shortcut(c, Key::C), Action::Copy),
@@ -184,7 +185,6 @@ impl StudioApp {
             send: MockSendPanel::default(),
             trace: TracePanel::default(),
             status,
-            clipboard: Vec::new(),
             allow_close: false,
             offset: None,
             text: None,
@@ -526,28 +526,21 @@ impl StudioApp {
                 None => self.status = "Nothing to redo".into(),
             },
             Action::Copy | Action::Cut => {
-                self.clipboard = self.ws.tab_mut().editor.selected().into_iter().cloned().collect();
-                if a == Action::Cut {
+                let n = self.ws.copy_selection();
+                if n == 0 {
+                    self.status = ss_doc::EditError::EmptySelection.to_string();
+                } else if a == Action::Cut {
                     let r = self.ws.tab_mut().editor.delete_selected();
                     self.report(r);
+                } else {
+                    self.status = format!("Copied {n} object(s)");
                 }
             }
             Action::Paste => {
-                if self.clipboard.is_empty() {
+                if self.ws.clipboard.is_empty() {
                     return;
                 }
-                let mut objs = self.clipboard.clone();
-                for o in &mut objs {
-                    o.reassign_ids();
-                    o.transform = ss_geom::Affine::translate(Vec2::new(PASTE_OFFSET_MM, PASTE_OFFSET_MM)) * o.transform;
-                }
-                // The next paste lands a further step away.
-                self.clipboard = objs.clone();
-                let r = self.ws.tab_mut().editor.apply("Paste", |d, sel| {
-                    *sel = objs.iter().map(|o| o.id).collect();
-                    d.objects.extend(objs);
-                    Ok(())
-                });
+                let r = self.ws.paste(PASTE_OFFSET_MM);
                 self.report(r);
             }
             Action::Duplicate => {
@@ -766,7 +759,7 @@ impl StudioApp {
                 ui.separator();
                 item(ui, "Cut", Action::Cut, any, actions);
                 item(ui, "Copy", Action::Copy, any, actions);
-                item(ui, "Paste", Action::Paste, !self.clipboard.is_empty(), actions);
+                item(ui, "Paste", Action::Paste, !self.ws.clipboard.is_empty(), actions);
                 item(ui, "Duplicate", Action::Duplicate, any, actions);
                 item(ui, "Delete", Action::Delete, any, actions);
                 ui.separator();
@@ -776,8 +769,8 @@ impl StudioApp {
             ui.menu_button("Object", |ui| {
                 item(ui, "Group", Action::Group, many, actions);
                 item(ui, "Ungroup", Action::Ungroup, any, actions);
-                item(ui, "Make compound path", Action::MakeCompound, many, actions);
-                item(ui, "Release compound path", Action::ReleaseCompound, any, actions);
+                item(ui, "Make compound path (Ctrl+E)", Action::MakeCompound, many, actions);
+                item(ui, "Release compound path (Ctrl+Shift+E)", Action::ReleaseCompound, any, actions);
                 ui.separator();
                 item(ui, "Weld", Action::Weld, many, actions);
                 item(ui, "Subtract", Action::Subtract, many, actions);
@@ -1149,6 +1142,9 @@ impl eframe::App for StudioApp {
                 let trace_open = trace_header.show(ui, |ui| {
                     self.trace.ui(ui, editor, layer, &mut self.canvas, &mut self.status);
                 });
+                if self.trace.take_select_request() {
+                    self.tool_state.set_active(Tool::Select);
+                }
                 if trace_open.body_response.is_none()
                     && tool != Tool::MagicWand
                     && !self.trace.has_wand_selection()

@@ -70,6 +70,8 @@ pub struct ExtractOptions {
     pub dilate_px: usize,
     /// Outer silhouette base: stacked under every earlier extraction.
     pub base: bool,
+    /// Punch the extracted pixels out of the source image. An outer base leaves the source whole.
+    pub punch: bool,
 }
 
 /// Moves a top-level source image to the very back so extracted vector layers draw above it.
@@ -286,7 +288,7 @@ impl Editor {
         layer_name: &str,
         color: Rgba,
     ) -> Result<(LayerId, ObjectId), EditError> {
-        let opts = ExtractOptions { target: ExtractTarget::NewLayer, dilate_px, base: false };
+        let opts = ExtractOptions { target: ExtractTarget::NewLayer, dilate_px, base: false, punch: true };
         self.extract_with(source, paths_px, raster, extracted_mask, layer_name, color, opts)
     }
 
@@ -344,7 +346,9 @@ impl Editor {
             let path_id = obj.id;
             d.objects.push(obj);
 
-            if let Some(ObjectKind::Image(img)) = d.find_mut(source).map(|o| &mut o.kind) {
+            if opts.punch
+                && let Some(ObjectKind::Image(img)) = d.find_mut(source).map(|o| &mut o.kind)
+            {
                 let (iw, ih) = (img.width_px as usize, img.height_px as usize);
                 if iw > 0 && ih > 0 {
                     let [u0, v0, u1, v1] = img.crop_uv();
@@ -380,8 +384,7 @@ impl Editor {
                 let o = d.objects.remove(i);
                 d.objects.insert(s + 1, o);
             }
-            // Keep the source image selected so iterative color extraction can continue immediately.
-            *sel = vec![source];
+            *sel = vec![path_id];
             Ok((layer_id, path_id))
         })
     }
@@ -909,25 +912,34 @@ mod tests {
 
         // Second red piece appended to the same layer: no new layer, same layer id on the object.
         let sq2 = Rect::new(6.0, 6.0, 9.0, 9.0).to_path(0.0);
-        let opts = ExtractOptions { target: ExtractTarget::Append(layer), dilate_px: 0, base: false };
+        let opts = ExtractOptions { target: ExtractTarget::Append(layer), dilate_px: 0, base: false, punch: true };
         let (l2, second) = ed.extract_with(src, &[sq2], (10, 10), &square_mask(6, 9), "Red piece", red, opts).unwrap();
         assert_eq!(l2, layer);
         assert_eq!(ed.doc.layers.len(), 2);
         assert_eq!(ed.doc.find(second).unwrap().layer, layer);
         assert!(ed.doc.index_of(second) > ed.doc.index_of(first));
         assert_eq!(ed.doc.index_of(src), Some(0));
-        assert_eq!(ed.selection, vec![src]);
+        assert_eq!(ed.selection, vec![second], "the new shape is selected, ready to move");
 
-        // Outer base slides directly above the image, beneath earlier extractions.
+        // Outer base slides directly above the image, beneath earlier extractions, and leaves the
+        // source image whole.
+        let punched = |ed: &Editor| match &ed.doc.find(src).unwrap().kind {
+            ObjectKind::Image(i) => i.consumed_mask.as_ref().map_or(0, |m| m.iter().filter(|&&v| v == 255).count()),
+            _ => unreachable!(),
+        };
+        let before = punched(&ed);
+        assert!(before > 0);
         let blk = Rgba::rgb(40, 40, 40);
         let all = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.0);
-        let opts = ExtractOptions { target: ExtractTarget::NewLayer, dilate_px: 0, base: true };
-        let (_, base_obj) = ed.extract_with(src, &[all], (10, 10), &[false; 100], "Base", blk, opts).unwrap();
+        let opts = ExtractOptions { target: ExtractTarget::NewLayer, dilate_px: 1, base: true, punch: false };
+        let (_, base_obj) = ed.extract_with(src, &[all], (10, 10), &[true; 100], "Base", blk, opts).unwrap();
         assert_eq!(ed.doc.index_of(base_obj), Some(1));
+        assert_eq!(punched(&ed), before, "outer base must not punch the source");
+        assert_eq!(ed.selection, vec![base_obj]);
 
         // A vanished layer is rejected without recording history.
         let n = ed.doc.objects.len();
-        let opts = ExtractOptions { target: ExtractTarget::Append(Uuid::new_v4()), dilate_px: 0, base: false };
+        let opts = ExtractOptions { target: ExtractTarget::Append(Uuid::new_v4()), dilate_px: 0, base: false, punch: true };
         assert!(ed.extract_with(src, &[Rect::new(0.0, 0.0, 1.0, 1.0).to_path(0.0)], (10, 10), &[false; 100], "x", red, opts).is_err());
         assert_eq!(ed.doc.objects.len(), n);
 
@@ -984,6 +996,26 @@ mod tests {
         assert_eq!(ed.undo().as_deref(), Some("Delete Point"));
         assert_eq!(ed.undo().as_deref(), Some("Add Point"));
         assert!(ed.insert_path_node(id, Point::new(50.0, 50.0), 0.1).is_err());
+    }
+
+    #[test]
+    fn deleting_a_point_of_a_triangular_hole_removes_the_hole_in_one_undo_step() {
+        let (mut ed, id) = editor_with_square();
+        let mut compound = ed.doc.find(id).unwrap().page_paths().remove(0);
+        let mut hole = BezPath::new();
+        hole.move_to((2.0, 2.0));
+        hole.line_to((6.0, 2.0));
+        hole.line_to((4.0, 6.0));
+        hole.close_path();
+        for el in hole.elements() {
+            compound.push(*el);
+        }
+        assert!(ed.set_path_live(id, compound));
+        assert_eq!(ed.path_nodes(id).unwrap().subs.len(), 2);
+        ed.delete_path_node(id, NodeId { sub: 1, index: 1 }).unwrap();
+        assert_eq!(ed.path_nodes(id).unwrap().subs.len(), 1);
+        assert_eq!(ed.undo().as_deref(), Some("Delete Point"));
+        assert_eq!(ed.path_nodes(id).unwrap().subs.len(), 2);
     }
 
     #[test]

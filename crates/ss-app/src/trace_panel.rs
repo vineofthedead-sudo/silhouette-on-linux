@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 
 use egui::Ui;
-use ss_doc::{Editor, ExtractOptions, ExtractTarget, ImageData, LayerId, ObjectId, ObjectKind, Rgba};
+use ss_doc::{Editor, ExtractOptions, ExtractTarget, ImageData, LayerId, Object, ObjectId, ObjectKind, Rgba};
 use ss_geom::flatten::flatten;
 use ss_geom::trace::{
     TraceOptions, WandMode, WandOptions, apply_consumed_mask_to_rgba, combine_mask, crop_rgba_normalized, exterior_background_mask,
@@ -27,8 +27,10 @@ struct Raster {
     consumed: Vec<bool>,
 }
 
-fn image_state_sig(img: &ImageData) -> u64 {
+fn image_state_sig(obj: &Object, img: &ImageData) -> u64 {
     let mut h = DefaultHasher::new();
+    obj.transform.as_coeffs().map(f64::to_bits).hash(&mut h);
+    img.rect.map(f64::to_bits).hash(&mut h);
     img.encoded.len().hash(&mut h);
     img.width_px.hash(&mut h);
     img.height_px.hash(&mut h);
@@ -183,6 +185,10 @@ pub struct TracePanel {
     wand_mask: Option<Vec<bool>>,
     wand_invert: bool,
     dilate_extract: bool,
+    /// Fill pinholes and enclosed rings inside each extracted piece so it cuts as solid paper.
+    fill_holes: bool,
+    /// Set after an extraction so the app can hand the new shape to the Select tool.
+    select_requested: bool,
     extract_target: TargetChoice,
     auto_knockout: bool,
     /// How far from pure white (per channel) a pixel may be and still count as background.
@@ -206,6 +212,8 @@ impl Default for TracePanel {
             wand_mask: None,
             wand_invert: false,
             dilate_extract: true,
+            fill_holes: true,
+            select_requested: false,
             extract_target: TargetChoice::NewLayer,
             auto_knockout: false,
             knockout_tolerance: 24,
@@ -229,10 +237,18 @@ impl TracePanel {
         self.wand_mask.is_some()
     }
 
+    /// True once after an extraction: the app should switch to the Select tool.
+    pub fn take_select_request(&mut self) -> bool {
+        std::mem::take(&mut self.select_requested)
+    }
+
     fn ensure_raster(&mut self, editor: &Editor, id: ObjectId) -> bool {
-        let sig = match editor.doc.find(id).map(|o| &o.kind) {
-            Some(ObjectKind::Image(img)) => image_state_sig(img),
-            _ => return false,
+        let sig = match editor.doc.find(id) {
+            Some(o) => match &o.kind {
+                ObjectKind::Image(img) => image_state_sig(o, img),
+                _ => return false,
+            },
+            None => return false,
         };
         if self.source != Some(id) || self.raster_sig != sig {
             self.source = Some(id);
@@ -487,10 +503,21 @@ impl TracePanel {
             }
             m
         };
-        let paths = if use_wand {
-            self.trace_wand(outer_base)
+        let fill = self.fill_holes && !outer_base;
+        let (punch_mask, paths) = if fill {
+            let mut solid = fill_interior_holes(&mask, w, h);
+            // Pixels already extracted stay open, so a ring never covers a piece cut earlier.
+            for (slot, &c) in solid.iter_mut().zip(&r.consumed) {
+                if c {
+                    *slot = false;
+                }
+            }
+            let paths = trace_soft_mask(&solid, w, h, &TraceOptions { outer_only: false, ..self.opts });
+            (solid, paths)
+        } else if use_wand {
+            (mask.clone(), self.trace_wand(outer_base))
         } else {
-            self.trace(outer_base)
+            (mask.clone(), self.trace(outer_base))
         };
         let (layer_name, color) = if outer_base {
             ("Layer — Shadow Base".to_owned(), Rgba::rgb(0x38, 0x38, 0x42))
@@ -510,8 +537,8 @@ impl TracePanel {
                 }
             }
         };
-        let opts = ExtractOptions { target, dilate_px: usize::from(self.dilate_extract), base: outer_base };
-        match editor.extract_with(id, &paths, (r.width, r.height), &mask, &layer_name, color, opts) {
+        let opts = ExtractOptions { target, dilate_px: usize::from(self.dilate_extract), base: outer_base, punch: !outer_base };
+        match editor.extract_with(id, &paths, (r.width, r.height), &punch_mask, &layer_name, color, opts) {
             Ok((layer, _)) => {
                 let dest = editor.doc.layer(layer).map_or(layer_name.clone(), |l| l.name.clone());
                 *status = format!("Extracted {} contour(s) to {dest}", paths.len());
@@ -520,6 +547,7 @@ impl TracePanel {
                 self.wand_mask = None;
                 self.raster_sig = 0; // force reload with updated consumed_mask
                 self.dirty = true;
+                self.select_requested = true;
             }
             Err(e) => *status = format!("Extract to Layer: {e}"),
         }
@@ -690,6 +718,8 @@ impl TracePanel {
             }
         });
         ui.checkbox(&mut self.dilate_extract, "Dilate mask (1 px) on Extract");
+        ui.checkbox(&mut self.fill_holes, "Fill interior holes")
+            .on_hover_text("Make each extracted piece solid: pinholes and enclosed rings (eyes, centres) are filled. Uncheck to keep them as cut-outs.");
         let shift = ui.input(|i| i.modifiers.shift);
         let can_extract = !use_wand || self.wand_mask.is_some();
         ui.add_enabled_ui(can_extract, |ui| {
@@ -703,7 +733,7 @@ impl TracePanel {
                 }
                 if ui
                     .button("Extract Outer Base Layer")
-                    .on_hover_text("Create a solid shadowbox backing layer from the outer silhouette, under the other layers")
+                    .on_hover_text("Create a solid shadowbox backing layer from the outer silhouette, under the other layers. The source image is left untouched.")
                     .clicked()
                 {
                     self.commit_extract(editor, layer, canvas, true, shift, status);
@@ -848,5 +878,64 @@ mod tests {
         assert_eq!(blue.layer, layer);
         assert!(blue.style.fill.is_some_and(|c| c.b > 150));
         assert_eq!(ed.doc.index_of(id), Some(0));
+    }
+
+    fn subpath_count(ed: &Editor, name_part: &str) -> usize {
+        let o = ed.doc.objects.iter().find(|o| o.name.contains(name_part)).expect("extracted shape");
+        let ObjectKind::Path { path, .. } = &o.kind else { panic!("not a path") };
+        ops::subpaths(path).len()
+    }
+
+    #[test]
+    fn fill_interior_holes_makes_solid_pieces_and_off_keeps_the_ring() {
+        let ctx = egui::Context::default();
+        for (fill, subpaths, core_alpha) in [(true, 1, 0), (false, 2, 255)] {
+            let (mut ed, id) = catalog();
+            let layer = ed.doc.default_layer();
+            let mut canvas = Canvas::default();
+            let mut panel = TracePanel { fill_holes: fill, dilate_extract: false, opts: TraceOptions { min_area_px: 0.0, ..TraceOptions::default() }, ..TracePanel::default() };
+            let mut status = String::new();
+            panel.handle_wand_click(&ctx, Point::new(5.0, 5.0), false, false, &mut ed, &mut canvas, &mut status);
+            panel.commit_extract(&mut ed, layer, &mut canvas, false, false, &mut status);
+            assert!(status.starts_with("Extracted"), "{status}");
+            assert_eq!(subpath_count(&ed, "Red"), subpaths, "fill_holes = {fill}");
+            assert_eq!(alpha_at(&ed, id, 6, 6), core_alpha, "fill_holes = {fill}");
+            assert_eq!(alpha_at(&ed, id, 5, 5), 0);
+            assert!(panel.take_select_request(), "extraction hands over to the Select tool");
+            assert!(!panel.take_select_request());
+            assert_eq!(ed.selection.len(), 1);
+            assert_ne!(ed.selection[0], id, "the new shape is selected, not the source image");
+        }
+    }
+
+    #[test]
+    fn outer_base_leaves_the_source_image_whole() {
+        let (mut ed, id) = catalog();
+        let layer = ed.doc.default_layer();
+        let mut canvas = Canvas::default();
+        let mut panel = TracePanel { auto_knockout: true, ..TracePanel::default() };
+        let mut status = String::new();
+        assert!(panel.prepare(&mut ed, id));
+        panel.commit_extract(&mut ed, layer, &mut canvas, true, false, &mut status);
+        assert!(status.starts_with("Extracted"), "{status}");
+        let base = ed.doc.objects.iter().find(|o| o.name.contains("Shadow Base")).expect("base layer shape");
+        assert!(ed.doc.index_of(base.id) > ed.doc.index_of(id));
+        for (x, y) in [(5, 5), (6, 6), (15, 15)] {
+            assert_eq!(alpha_at(&ed, id, x, y), 255, "pixel {x},{y} must survive");
+        }
+        assert!(panel.take_select_request());
+    }
+
+    #[test]
+    fn moving_the_image_refreshes_the_trace_preview_raster() {
+        let (mut ed, id) = catalog();
+        let mut panel = TracePanel::default();
+        assert!(panel.prepare(&mut ed, id));
+        panel.dirty = false;
+        assert!(panel.prepare(&mut ed, id));
+        assert!(!panel.dirty, "an unchanged image keeps its preview");
+        ed.doc.find_mut(id).unwrap().transform = ss_geom::Affine::translate((10.0, 0.0));
+        assert!(panel.prepare(&mut ed, id));
+        assert!(panel.dirty, "a moved image must redraw the pink preview");
     }
 }
