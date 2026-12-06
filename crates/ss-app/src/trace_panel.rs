@@ -1,16 +1,17 @@
 //! Auto-Trace & Magic Wand panel: turns a selected raster image (or Magic Wand color selection)
 //! into smooth vector cut contours, with Trace, Trace Outer Edge, and Trace & Detach.
 
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 
 use egui::Ui;
-use ss_doc::{Editor, ImageData, LayerId, ObjectId, ObjectKind, Rgba};
+use ss_doc::{Editor, ExtractOptions, ExtractTarget, ImageData, LayerId, ObjectId, ObjectKind, Rgba};
 use ss_geom::flatten::flatten;
 use ss_geom::trace::{
-    TraceOptions, WandMode, WandOptions, apply_consumed_mask_to_rgba, combine_mask, crop_rgba_normalized, fill_interior_holes,
-    invert_mask, magic_wand_select, mask_from_rgba, mask_to_masked_rgba, sample_average_rgb, trace_rgba, trace_soft_mask,
+    TraceOptions, WandMode, WandOptions, apply_consumed_mask_to_rgba, combine_mask, crop_rgba_normalized, exterior_background_mask,
+    fill_interior_holes, invert_mask, magic_wand_select, mask_from_rgba, mask_to_masked_rgba, sample_average_rgb, trace_rgba, trace_soft_mask,
 };
 use ss_geom::{BezPath, Point, ops};
 
@@ -133,6 +134,42 @@ fn encode_png(rgba: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
     Some(buf.into_inner())
 }
 
+/// Marks the exterior near-white (or transparent) background of `img` at full resolution, treating
+/// pixels that were already extracted as passable. One byte per image pixel, `1` = background.
+fn knockout_mask(img: &ImageData, min_channel: u8) -> Option<Vec<u8>> {
+    let mut rgba = image::load_from_memory(&img.encoded).ok()?.to_rgba8();
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    if (w, h) != (img.width_px as usize, img.height_px as usize) {
+        return None;
+    }
+    if let Some(mask) = &img.consumed_mask {
+        apply_consumed_mask_to_rgba(rgba.as_mut(), w, h, mask, w, h);
+    }
+    Some(exterior_background_mask(rgba.as_raw(), w, h, min_channel).into_iter().map(u8::from).collect())
+}
+
+/// Where Extract to Layer puts the new paper shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetChoice {
+    NewLayer,
+    ActiveLayer,
+    /// The layer already holding this colour, else a new layer.
+    MatchingColor,
+}
+
+impl TargetChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NewLayer => "New Layer",
+            Self::ActiveLayer => "Append to Active Layer",
+            Self::MatchingColor => "Append to Matching-Color Layer",
+        }
+    }
+}
+
+/// How close (per channel) an existing layer's colour must be to count as the same paper.
+const MATCH_TOLERANCE: u8 = 24;
+
 pub struct TracePanel {
     opts: TraceOptions,
     live_preview: bool,
@@ -146,6 +183,12 @@ pub struct TracePanel {
     wand_mask: Option<Vec<bool>>,
     wand_invert: bool,
     dilate_extract: bool,
+    extract_target: TargetChoice,
+    auto_knockout: bool,
+    /// How far from pure white (per channel) a pixel may be and still count as background.
+    knockout_tolerance: u8,
+    /// Images already knocked out automatically, so undoing it is not fought by the next click.
+    knocked: HashSet<ObjectId>,
 }
 
 impl Default for TracePanel {
@@ -163,6 +206,10 @@ impl Default for TracePanel {
             wand_mask: None,
             wand_invert: false,
             dilate_extract: true,
+            extract_target: TargetChoice::NewLayer,
+            auto_knockout: false,
+            knockout_tolerance: 24,
+            knocked: HashSet::new(),
         }
     }
 }
@@ -198,6 +245,38 @@ impl TracePanel {
             self.dirty = true;
         }
         self.raster.is_some()
+    }
+
+    /// Knocks the exterior white background out of image `id`. Returns whether pixels changed.
+    fn knockout(&mut self, editor: &mut Editor, id: ObjectId, status: Option<&mut String>) -> bool {
+        self.knocked.insert(id);
+        let result = match editor.doc.find(id).map(|o| &o.kind) {
+            Some(ObjectKind::Image(img)) => match knockout_mask(img, 255 - self.knockout_tolerance) {
+                Some(mask) => editor.knockout_background(id, &mask).map_err(|e| e.to_string()),
+                None => Err("could not decode the image".to_string()),
+            },
+            _ => Err("select a placed image".to_string()),
+        };
+        let ok = result.is_ok();
+        if let Some(status) = status {
+            *status = match result {
+                Ok(n) => format!("Knockout Background: removed {n} outer background pixel(s)"),
+                Err(e) => format!("Knockout Background: {e}"),
+            };
+        }
+        if ok {
+            self.raster_sig = 0;
+            self.dirty = true;
+        }
+        ok
+    }
+
+    /// Loads the raster of `id`, first knocking out its white background once when auto-knockout is on.
+    fn prepare(&mut self, editor: &mut Editor, id: ObjectId) -> bool {
+        if self.auto_knockout && !self.knocked.contains(&id) && Self::target(editor) == Some(id) {
+            self.knockout(editor, id, None);
+        }
+        self.ensure_raster(editor, id)
     }
 
     fn active_wand_mask(&self) -> Option<Vec<bool>> {
@@ -267,7 +346,7 @@ impl TracePanel {
         if editor.selection.as_slice() != [id] {
             editor.select_only(id);
         }
-        if !self.ensure_raster(editor, id) {
+        if !self.prepare(editor, id) {
             *status = "Magic Wand: could not decode image".into();
             return;
         }
@@ -389,8 +468,9 @@ impl TracePanel {
         }
     }
 
-    fn commit_extract(&mut self, editor: &mut Editor, canvas: &mut Canvas, use_wand: bool, outer_base: bool, status: &mut String) {
+    fn commit_extract(&mut self, editor: &mut Editor, active: LayerId, canvas: &mut Canvas, outer_base: bool, append_active: bool, status: &mut String) {
         let (Some(id), Some(r)) = (self.source, &self.raster) else { return };
+        let use_wand = self.wand_mask.is_some();
         let (w, h) = (r.width as usize, r.height as usize);
         let mask = if use_wand {
             let Some(m) = self.active_wand_mask() else {
@@ -419,10 +499,22 @@ impl TracePanel {
             let name = format!("Layer — {} #{:02X}{:02X}{:02X}", color_name(rgb), rgb[0], rgb[1], rgb[2]);
             (name, Rgba::rgb(rgb[0], rgb[1], rgb[2]))
         };
-        let dilate = if self.dilate_extract { 1 } else { 0 };
-        match editor.extract_to_layer(id, &paths, (r.width, r.height), &mask, dilate, &layer_name, color) {
-            Ok(_) => {
-                *status = format!("Extracted {} contour(s) to {layer_name}", paths.len());
+        let target = if append_active {
+            ExtractTarget::Append(active)
+        } else {
+            match self.extract_target {
+                TargetChoice::NewLayer => ExtractTarget::NewLayer,
+                TargetChoice::ActiveLayer => ExtractTarget::Append(active),
+                TargetChoice::MatchingColor => {
+                    editor.layer_matching_color(color, MATCH_TOLERANCE).map_or(ExtractTarget::NewLayer, ExtractTarget::Append)
+                }
+            }
+        };
+        let opts = ExtractOptions { target, dilate_px: usize::from(self.dilate_extract), base: outer_base };
+        match editor.extract_with(id, &paths, (r.width, r.height), &mask, &layer_name, color, opts) {
+            Ok((layer, _)) => {
+                let dest = editor.doc.layer(layer).map_or(layer_name.clone(), |l| l.name.clone());
+                *status = format!("Extracted {} contour(s) to {dest}", paths.len());
                 canvas.trace_preview.clear();
                 canvas.clear_wand_overlay();
                 self.wand_mask = None;
@@ -463,64 +555,36 @@ impl TracePanel {
                 }
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Knockout White Background")
+                .on_hover_text("Make the outer near-white background transparent so it never covers the mat or layers beneath")
+                .clicked()
+            {
+                self.knockout(editor, id, Some(status));
+            }
+            ui.checkbox(&mut self.auto_knockout, "Auto").on_hover_text("Knock out the outer white background as soon as an image is picked");
+        });
+        ui.add(egui::Slider::new(&mut self.knockout_tolerance, 0..=80).text("White tolerance"));
     }
 
-    /// Tool Options UI shown when Magic Wand (`W`) is active.
-    pub fn wand_ui(&mut self, ui: &mut Ui, editor: &mut Editor, layer: LayerId, canvas: &mut Canvas, status: &mut String) {
-        if let Some(id) = Self::target(editor) {
-            self.ensure_raster(editor, id);
-            self.image_utility_ui(ui, editor, id, canvas, status);
-            ui.separator();
-        }
+    /// Tool Options for the Magic Wand: only how a click selects. Everything shared with Auto-Trace
+    /// (smoothing, extraction, knockout, tracing) lives once in the Auto-Trace & Magic Wand panel.
+    pub fn wand_ui(&mut self, ui: &mut Ui, editor: &Editor, canvas: &mut Canvas) {
         let mut changed = false;
         changed |= ui.add(egui::Slider::new(&mut self.wand_opts.tolerance, 0.0..=100.0).text("Tolerance")).changed();
         changed |= ui.checkbox(&mut self.wand_opts.contiguous, "Contiguous (flood fill)").changed();
         changed |= ui.checkbox(&mut self.wand_invert, "Invert Selection").changed();
-        ui.checkbox(&mut self.dilate_extract, "Dilate mask (1 px) on Extract");
-        changed |= ui
-            .add(egui::Slider::new(&mut self.opts.blur_sigma, 0.0..=4.0).text("Image smoothing (Scale)"))
-            .changed();
-        changed |= ui.add(egui::Slider::new(&mut self.opts.smoothing, 0.0..=1.0).text("Corner smoothing")).changed();
-        ui.horizontal(|ui| {
-            changed |= ui.selectable_value(&mut self.preview_outer, false, "All lines").changed();
-            changed |= ui.selectable_value(&mut self.preview_outer, true, "Outer edge").changed();
-            if ui.button("Clear Selection").clicked() {
-                self.wand_mask = None;
-                canvas.clear_wand_overlay();
-                canvas.trace_preview.clear();
-                self.contours = 0;
-            }
-        });
+        if ui.button("Clear Selection").clicked() {
+            self.wand_mask = None;
+            canvas.clear_wand_overlay();
+            canvas.trace_preview.clear();
+            self.contours = 0;
+        }
         if changed && self.wand_mask.is_some() {
             self.update_wand_preview(ui.ctx(), editor, canvas);
         }
-        let has_sel = self.wand_mask.is_some();
-        if has_sel {
-            ui.weak(format!("{} contour(s) in Magic Wand selection", self.contours));
-        } else {
-            ui.weak("Click on a placed image to sample a color.");
-        }
-        ui.add_enabled_ui(has_sel, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Extract to Layer").on_hover_text("Create a colored layer from the selection and punch it out of the image").clicked() {
-                    self.commit_extract(editor, canvas, true, false, status);
-                }
-                if ui.button("Extract Outer Base Layer").on_hover_text("Create a solid shadowbox backing layer from the outer silhouette").clicked() {
-                    self.commit_extract(editor, canvas, true, true, status);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Trace Selection").clicked() {
-                    self.commit_wand(editor, layer, canvas, false, status);
-                }
-                if ui.button("Trace Outer Edge").clicked() {
-                    self.commit_wand(editor, layer, canvas, true, status);
-                }
-                if ui.button("Trace & Detach").clicked() {
-                    self.commit_detach(editor, layer, canvas, true, status);
-                }
-            });
-        });
+        ui.weak("Shift+click adds, Alt+click subtracts. Extract and trace options are in Auto-Trace & Magic Wand below.");
     }
 
     /// The selected image, if exactly one placed image is selected.
@@ -558,9 +622,10 @@ impl TracePanel {
         }
     }
 
+    /// The single panel shared by Auto-Trace (threshold) and the Magic Wand (colour selection).
     pub fn ui(&mut self, ui: &mut Ui, editor: &mut Editor, layer: LayerId, canvas: &mut Canvas, status: &mut String) {
         let Some(id) = Self::target(editor) else {
-            ui.weak("Select one placed image to trace it into cut lines.");
+            ui.weak("Select one placed image, or click one with the Magic Wand (W).");
             if self.source.take().is_some() || !canvas.trace_preview.is_empty() {
                 canvas.trace_preview.clear();
                 self.raster = None;
@@ -568,73 +633,220 @@ impl TracePanel {
             }
             return;
         };
-        if !self.ensure_raster(editor, id) {
+        if !self.prepare(editor, id) {
             ui.weak("This image could not be read for tracing.");
             return;
         }
         self.image_utility_ui(ui, editor, id, canvas, status);
         ui.separator();
 
-        ui.label("Opaque images trace their dark areas; images with transparency trace their opaque shape.");
+        let use_wand = self.wand_mask.is_some();
         let mut changed = false;
-        changed |= ui.add(egui::Slider::new(&mut self.opts.threshold, 1..=254).text("Threshold")).changed();
+        if use_wand {
+            let n = self.active_wand_mask().map_or(0, |m| m.iter().filter(|&&b| b).count());
+            ui.label(format!("Source: Magic Wand selection ({n} px, {} contour(s))", self.contours));
+        } else {
+            ui.label("Source: image threshold. Opaque images trace their dark areas; images with transparency trace their opaque shape.");
+            changed |= ui.add(egui::Slider::new(&mut self.opts.threshold, 1..=254).text("Threshold")).changed();
+            changed |= ui
+                .add(egui::DragValue::new(&mut self.opts.min_area_px).range(0.0..=10_000.0).speed(0.5).prefix("Ignore specks under ").suffix(" px²"))
+                .changed();
+            changed |= ui.checkbox(&mut self.opts.invert, "Invert (trace the light areas)").changed();
+        }
         changed |= ui
             .add(egui::Slider::new(&mut self.opts.blur_sigma, 0.0..=4.0).text("Image smoothing (Scale)"))
             .on_hover_text("Gaussian pre-smoothing (px) before contour extraction to clean low-res/JPEG noise")
             .changed();
         changed |= ui.add(egui::Slider::new(&mut self.opts.smoothing, 0.0..=1.0).text("Corner smoothing")).changed();
-        changed |= ui
-            .add(egui::DragValue::new(&mut self.opts.min_area_px).range(0.0..=10_000.0).speed(0.5).prefix("Ignore specks under ").suffix(" px²"))
-            .changed();
-        changed |= ui.checkbox(&mut self.opts.invert, "Invert (trace the light areas)").changed();
         ui.horizontal(|ui| {
-            changed |= ui.checkbox(&mut self.live_preview, "Preview").changed();
+            if !use_wand {
+                changed |= ui.checkbox(&mut self.live_preview, "Preview").changed();
+            }
             changed |= ui.selectable_value(&mut self.preview_outer, false, "All lines").changed();
             changed |= ui.selectable_value(&mut self.preview_outer, true, "Outer edge").changed();
         });
-        if changed || self.dirty {
+        if use_wand {
+            if changed {
+                self.update_wand_preview(ui.ctx(), editor, canvas);
+            }
+        } else if changed || self.dirty {
             self.dirty = false;
-            if self.live_preview && !self.has_wand_selection() {
+            if self.live_preview {
                 self.update_preview(editor, canvas);
-            } else if !self.live_preview && !self.has_wand_selection() {
+            } else {
                 canvas.trace_preview.clear();
                 self.contours = 0;
             }
         }
-        if self.live_preview {
+        if !use_wand && self.live_preview {
             ui.weak(format!("{} contour(s) in the preview", self.contours));
         }
-        ui.checkbox(&mut self.dilate_extract, "Dilate mask (1 px) on Extract");
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Extract to Layer")
-                .on_hover_text("Create a colored layer from the traced shapes and punch them out of the image")
-                .clicked()
-            {
-                self.commit_extract(editor, canvas, false, false, status);
-            }
-            if ui
-                .button("Extract Outer Base Layer")
-                .on_hover_text("Create a shadowbox backing layer from the outer silhouette")
-                .clicked()
-            {
-                self.commit_extract(editor, canvas, false, true, status);
+
+        ui.separator();
+        ui.label("Paper layers");
+        egui::ComboBox::from_id_salt("extract-target").selected_text(self.extract_target.label()).show_ui(ui, |ui| {
+            for t in [TargetChoice::NewLayer, TargetChoice::ActiveLayer, TargetChoice::MatchingColor] {
+                ui.selectable_value(&mut self.extract_target, t, t.label());
             }
         });
+        ui.checkbox(&mut self.dilate_extract, "Dilate mask (1 px) on Extract");
+        let shift = ui.input(|i| i.modifiers.shift);
+        let can_extract = !use_wand || self.wand_mask.is_some();
+        ui.add_enabled_ui(can_extract, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Extract to Layer")
+                    .on_hover_text("Fill the pieces with their sampled colour as a paper layer and punch them out of the image. Shift+click appends to the active layer.")
+                    .clicked()
+                {
+                    self.commit_extract(editor, layer, canvas, false, shift, status);
+                }
+                if ui
+                    .button("Extract Outer Base Layer")
+                    .on_hover_text("Create a solid shadowbox backing layer from the outer silhouette, under the other layers")
+                    .clicked()
+                {
+                    self.commit_extract(editor, layer, canvas, true, shift, status);
+                }
+            });
+        });
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
             if ui.button("Trace").on_hover_text("Create every cut line shown in the preview").clicked() {
-                self.commit(editor, layer, canvas, false, status);
+                if use_wand {
+                    self.commit_wand(editor, layer, canvas, false, status);
+                } else {
+                    self.commit(editor, layer, canvas, false, status);
+                }
             }
             if ui.button("Trace Outer Edge").on_hover_text("Create only the outermost cut lines").clicked() {
-                self.commit(editor, layer, canvas, true, status);
+                if use_wand {
+                    self.commit_wand(editor, layer, canvas, true, status);
+                } else {
+                    self.commit(editor, layer, canvas, true, status);
+                }
             }
             if ui
                 .button("Trace & Detach")
                 .on_hover_text("Create the outer cut line and remove the exterior background from the image")
                 .clicked()
             {
-                self.commit_detach(editor, layer, canvas, false, status);
+                self.commit_detach(editor, layer, canvas, use_wand, status);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::decode_image;
+    use ss_doc::{Document, Object};
+    use ss_geom::{Point, Shape};
+
+    const RED: [u8; 4] = [210, 30, 30, 255];
+    const BLUE: [u8; 4] = [20, 60, 200, 255];
+
+    /// 24×24 px white page: red square (4..10) with an enclosed white 2×2 core, blue square (14..20).
+    fn catalog() -> (Editor, ObjectId) {
+        let mut rgba = vec![255u8; 24 * 24 * 4];
+        let mut paint = |x0: usize, x1: usize, c: [u8; 4]| {
+            for y in x0..x1 {
+                for x in x0..x1 {
+                    rgba[(y * 24 + x) * 4..][..4].copy_from_slice(&c);
+                }
+            }
+        };
+        paint(4, 10, RED);
+        paint(14, 20, BLUE);
+        for y in 6..8 {
+            for x in 6..8 {
+                rgba[(y * 24 + x) * 4..][..4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let png = encode_png(rgba, 24, 24).unwrap();
+        let img = ImageData::from_png(png, ss_geom::Rect::new(0.0, 0.0, 24.0, 24.0)).unwrap();
+        let mut ed = Editor::new(Document::default());
+        let layer = ed.doc.default_layer();
+        // A vector shape that already sits under the image on the mat.
+        ed.add(Object::path("Under", layer, ss_geom::Rect::new(0.0, 0.0, 24.0, 24.0).to_path(0.0)));
+        let id = ed.add(Object::image("Catalog", layer, img));
+        ed.select_only(id);
+        (ed, id)
+    }
+
+    fn alpha_at(ed: &Editor, id: ObjectId, x: usize, y: usize) -> u8 {
+        let Some(ObjectKind::Image(img)) = ed.doc.find(id).map(|o| &o.kind) else { panic!("not an image") };
+        decode_image(img).unwrap().pixels[y * 24 + x].a()
+    }
+
+    #[test]
+    fn knockout_makes_only_the_exterior_white_transparent() {
+        let (mut ed, id) = catalog();
+        assert_eq!(alpha_at(&ed, id, 0, 0), 255, "opaque white page before knockout");
+        let mut panel = TracePanel::default();
+        assert!(panel.knockout(&mut ed, id, None));
+        assert_eq!(alpha_at(&ed, id, 0, 0), 0);
+        assert_eq!(alpha_at(&ed, id, 23, 12), 0);
+        assert_eq!(alpha_at(&ed, id, 5, 5), 255, "artwork stays");
+        assert_eq!(alpha_at(&ed, id, 6, 6), 255, "enclosed white stays");
+        assert_eq!(alpha_at(&ed, id, 12, 12), 0, "white between pieces is exterior");
+        // Nothing left to remove the second time.
+        assert!(!panel.knockout(&mut ed, id, None));
+        ed.undo();
+        assert_eq!(alpha_at(&ed, id, 0, 0), 255);
+    }
+
+    #[test]
+    fn auto_knockout_runs_once_per_image_and_respects_undo() {
+        let (mut ed, id) = catalog();
+        let mut panel = TracePanel::default();
+        assert!(panel.prepare(&mut ed, id));
+        assert_eq!(alpha_at(&ed, id, 0, 0), 255, "off by default");
+
+        panel.auto_knockout = true;
+        assert!(panel.prepare(&mut ed, id));
+        assert_eq!(alpha_at(&ed, id, 0, 0), 0);
+        ed.undo();
+        assert!(panel.prepare(&mut ed, id));
+        assert_eq!(alpha_at(&ed, id, 0, 0), 255, "an undone automatic knockout is not redone");
+    }
+
+    #[test]
+    fn extract_builds_filled_paper_layers_above_a_pinned_source() {
+        let (mut ed, id) = catalog();
+        let layer = ed.doc.default_layer();
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::default();
+        let mut panel = TracePanel { auto_knockout: true, ..TracePanel::default() };
+        let mut status = String::new();
+
+        // Magic Wand click on the red square, then Extract to a new layer.
+        panel.handle_wand_click(&ctx, Point::new(5.0, 5.0), false, false, &mut ed, &mut canvas, &mut status);
+        assert!(panel.has_wand_selection(), "{status}");
+        panel.commit_extract(&mut ed, layer, &mut canvas, false, false, &mut status);
+        assert!(status.starts_with("Extracted"), "{status}");
+
+        let red = ed.doc.objects.iter().find(|o| o.name.contains("Red")).expect("red paper shape");
+        let fill = red.style.fill.expect("paper shapes are filled");
+        assert_eq!(fill.a, 255, "opaque cardstock, not a ghost outline");
+        assert!(fill.r > 150 && fill.g < 80 && fill.b < 80);
+        assert!(red.style.stroke.r < fill.r && red.style.stroke_width_mm > 0.0, "thin darker cut outline");
+        assert_ne!(red.layer, layer);
+        assert_eq!(ed.doc.index_of(id), Some(0), "source image pinned below vector layers");
+        assert!(ed.doc.index_of(red.id) > ed.doc.index_of(id));
+        assert_eq!(alpha_at(&ed, id, 0, 0), 0, "auto-knockout hid the white page");
+        assert_eq!(alpha_at(&ed, id, 5, 5), 0, "extracted pixels are punched out");
+        assert_eq!(alpha_at(&ed, id, 15, 15), 255, "other colours remain");
+        let layers_after_red = ed.doc.layers.len();
+
+        // Shift+Extract appends the blue piece to the active layer instead of adding one.
+        panel.handle_wand_click(&ctx, Point::new(15.0, 15.0), false, false, &mut ed, &mut canvas, &mut status);
+        panel.commit_extract(&mut ed, layer, &mut canvas, false, true, &mut status);
+        assert_eq!(ed.doc.layers.len(), layers_after_red);
+        let blue = ed.doc.objects.iter().find(|o| o.name.contains("Blue")).expect("blue paper shape");
+        assert_eq!(blue.layer, layer);
+        assert!(blue.style.fill.is_some_and(|c| c.b > 150));
+        assert_eq!(ed.doc.index_of(id), Some(0));
     }
 }

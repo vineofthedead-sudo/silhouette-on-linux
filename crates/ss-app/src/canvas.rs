@@ -89,6 +89,13 @@ impl View {
     }
 }
 
+/// Saved pan/zoom of a document tab.
+#[derive(Debug, Clone, Copy)]
+pub struct Viewport {
+    pub view: View,
+    auto_fit: Option<Rect>,
+}
+
 struct Cached {
     key: u64,
     lines: Vec<Polyline>,
@@ -283,7 +290,7 @@ fn decode_bytes(encoded: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
 }
 
-fn decode_image(img: &ImageData) -> Option<egui::ColorImage> {
+pub(crate) fn decode_image(img: &ImageData) -> Option<egui::ColorImage> {
     let mut decoded = image::load_from_memory(&img.encoded).ok()?;
     if decoded.width() > MAX_TEXTURE_SIDE || decoded.height() > MAX_TEXTURE_SIDE {
         decoded = decoded.thumbnail(MAX_TEXTURE_SIDE, MAX_TEXTURE_SIDE);
@@ -335,6 +342,31 @@ impl Canvas {
     pub fn fit_to(&mut self, r: Rect) {
         self.pending_fit = Some(r);
         self.auto_fit = Some(r);
+    }
+
+    /// The pan/zoom state, so a document tab can be left and re-entered where it was.
+    pub fn viewport(&self) -> Viewport {
+        Viewport { view: self.view, auto_fit: self.auto_fit }
+    }
+
+    pub fn set_viewport(&mut self, v: Viewport) {
+        self.view = v.view;
+        self.auto_fit = v.auto_fit;
+        self.pending_fit = None;
+    }
+
+    /// Drops everything that belongs to the document being left: gestures, tool-path overlay,
+    /// trace preview, Magic Wand highlight and the crop handles.
+    pub fn reset_for_document_switch(&mut self) {
+        self.cancel_interaction();
+        self.selected_node = None;
+        self.corner_nodes.clear();
+        self.overlay.clear();
+        self.trace_preview.clear();
+        self.clear_wand_overlay();
+        self.crop_image = None;
+        self.crop_drag = None;
+        self.wand_click = None;
     }
 
     /// Zooms around the centre of the canvas.

@@ -55,6 +55,33 @@ struct Pass<'a> {
     error: Option<ToolGeometryError>,
 }
 
+/// Where an extracted paper shape goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractTarget {
+    NewLayer,
+    /// Append to this existing layer.
+    Append(LayerId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtractOptions {
+    pub target: ExtractTarget,
+    /// Dilates the punched-out pixels to hide anti-aliased edge fringe.
+    pub dilate_px: usize,
+    /// Outer silhouette base: stacked under every earlier extraction.
+    pub base: bool,
+}
+
+/// Moves a top-level source image to the very back so extracted vector layers draw above it.
+fn pin_source_to_back(d: &mut Document, source: ObjectId) {
+    if let Some(i) = d.index_of(source)
+        && i > 0
+    {
+        let o = d.objects.remove(i);
+        d.objects.insert(0, o);
+    }
+}
+
 fn invalid(e: ToolGeometryError) -> EditError {
     match e {
         ToolGeometryError::InvalidStroke(m) => EditError::Invalid(m),
@@ -246,9 +273,8 @@ impl Editor {
         })
     }
 
-    /// Extracts traced contours (`paths_px`, in `raster` coordinates of the visible cropped region)
-    /// onto a brand-new named layer styled with `color`, and punches `extracted_mask` (optionally
-    /// dilated by `dilate_px`) into `source`'s non-destructive `consumed_mask` as one undo step.
+    /// Extracts traced contours onto a brand-new named layer, filled with `color` (see
+    /// [`Style::paper`]). Shorthand for [`Editor::extract_with`] with [`ExtractTarget::NewLayer`].
     #[allow(clippy::too_many_arguments)]
     pub fn extract_to_layer(
         &mut self,
@@ -260,6 +286,27 @@ impl Editor {
         layer_name: &str,
         color: Rgba,
     ) -> Result<(LayerId, ObjectId), EditError> {
+        let opts = ExtractOptions { target: ExtractTarget::NewLayer, dilate_px, base: false };
+        self.extract_with(source, paths_px, raster, extracted_mask, layer_name, color, opts)
+    }
+
+    /// Extracts traced contours (`paths_px`, in `raster` coordinates of the visible cropped region)
+    /// as a filled paper-layer shape and punches `extracted_mask` (optionally dilated) into
+    /// `source`'s non-destructive `consumed_mask`, all as one undo step. The shape goes onto a new
+    /// layer or is appended to an existing one. The source image is pinned to the back so the
+    /// vector layers always stay above it; `opts.base` slides the new shape just above the image
+    /// so it sits under every earlier extraction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_with(
+        &mut self,
+        source: ObjectId,
+        paths_px: &[BezPath],
+        raster: (u32, u32),
+        extracted_mask: &[bool],
+        name: &str,
+        color: Rgba,
+        opts: ExtractOptions,
+    ) -> Result<(LayerId, ObjectId), EditError> {
         let m = self.trace_transform(source, raster).ok_or(EditError::NotApplicable("Extract needs a placed image"))?;
         if paths_px.is_empty() || raster.0 == 0 || raster.1 == 0 {
             return Err(EditError::EmptyResult);
@@ -268,21 +315,32 @@ impl Editor {
         if extracted_mask.len() < rw * rh {
             return Err(EditError::Invalid("extracted mask size mismatch"));
         }
-        let punch = if dilate_px > 0 {
-            ss_geom::trace::dilate_mask(extracted_mask, rw, rh, dilate_px)
+        if let ExtractTarget::Append(l) = opts.target
+            && self.doc.layer(l).is_none()
+        {
+            return Err(EditError::NotApplicable("The target layer no longer exists"));
+        }
+        let punch = if opts.dilate_px > 0 {
+            ss_geom::trace::dilate_mask(extracted_mask, rw, rh, opts.dilate_px)
         } else {
             extracted_mask.to_vec()
         };
         let path = ops::transformed(&ops::combine(paths_px), m);
-        let label = layer_name.to_string();
-        self.apply(layer_name, |d, sel| {
-            let new_layer = Layer::new(label.clone());
-            let layer_id = new_layer.id;
-            d.layers.push(new_layer);
+        let label = name.to_string();
+        self.apply(name, |d, sel| {
+            let layer_id = match opts.target {
+                ExtractTarget::NewLayer => {
+                    let mut layer = Layer::new(label.clone());
+                    layer.color = color;
+                    let id = layer.id;
+                    d.layers.push(layer);
+                    id
+                }
+                ExtractTarget::Append(l) => l,
+            };
 
             let mut obj = Object::path(label, layer_id, path);
-            obj.style.stroke = color;
-            obj.style.fill = Some(Rgba { r: color.r, g: color.g, b: color.b, a: 96 });
+            obj.style = Style::paper(color);
             let path_id = obj.id;
             d.objects.push(obj);
 
@@ -313,9 +371,57 @@ impl Editor {
                     }
                 }
             }
+            pin_source_to_back(d, source);
+            if opts.base
+                && let Some(i) = d.index_of(path_id)
+                && let Some(s) = d.index_of(source)
+                && i > s + 1
+            {
+                let o = d.objects.remove(i);
+                d.objects.insert(s + 1, o);
+            }
             // Keep the source image selected so iterative color extraction can continue immediately.
             *sel = vec![source];
             Ok((layer_id, path_id))
+        })
+    }
+
+    /// Existing layer whose colour is within `tol` of `color` on every channel, preferring the
+    /// topmost one. Used to append a new colour piece to the layer that already holds that paper.
+    pub fn layer_matching_color(&self, color: Rgba, tol: u8) -> Option<LayerId> {
+        self.doc.layers.iter().rev().find(|l| l.color.is_near(color, tol)).map(|l| l.id)
+    }
+
+    /// Hides the exterior background of image `source` by marking `background` (one byte per
+    /// image pixel, non-zero = background) as consumed. One undo step. Returns how many pixels
+    /// were newly consumed.
+    pub fn knockout_background(&mut self, source: ObjectId, background: &[u8]) -> Result<usize, EditError> {
+        let Some(ObjectKind::Image(img)) = self.doc.find(source).map(|o| &o.kind) else {
+            return Err(EditError::NotApplicable("Knockout needs a placed image"));
+        };
+        let total = img.width_px as usize * img.height_px as usize;
+        if background.len() != total {
+            return Err(EditError::Invalid("background mask size mismatch"));
+        }
+        let fresh = |old: Option<&Vec<u8>>| background.iter().enumerate().filter(|&(i, &b)| b != 0 && old.is_none_or(|m| m[i] < 128)).count();
+        if fresh(img.consumed_mask.as_ref().filter(|m| m.len() == total)) == 0 {
+            return Err(EditError::NotApplicable("No outer background pixels to knock out"));
+        }
+        self.apply("Knockout Background", |d, _| {
+            let mut n = 0;
+            if let Some(ObjectKind::Image(img)) = d.find_mut(source).map(|o| &mut o.kind) {
+                let mask = img.consumed_mask.get_or_insert_with(|| vec![0u8; total]);
+                if mask.len() != total {
+                    mask.resize(total, 0);
+                }
+                for (m, &b) in mask.iter_mut().zip(background) {
+                    if b != 0 && *m < 128 {
+                        *m = 255;
+                        n += 1;
+                    }
+                }
+            }
+            Ok(n)
         })
     }
 
@@ -718,7 +824,12 @@ mod tests {
             .unwrap();
         assert_eq!(ed.doc.layers.len(), 2);
         assert_eq!(ed.doc.find(path_a).unwrap().layer, layer_a);
-        assert_eq!(ed.doc.find(path_a).unwrap().style.stroke, Rgba::rgb(0xF2, 0x65, 0x22));
+        // Paper look: opaque sampled-colour fill with a darker cut outline.
+        let pa = ed.doc.find(path_a).unwrap();
+        assert_eq!(pa.style.fill, Some(Rgba::rgb(0xF2, 0x65, 0x22)));
+        assert_eq!(pa.style.stroke, Rgba::rgb(0xF2, 0x65, 0x22).darker(0.55));
+        assert!(pa.style.stroke.r < 0xF2 && pa.style.stroke_width_mm > 0.0);
+        assert_eq!(ed.doc.layer(layer_a).unwrap().color, Rgba::rgb(0xF2, 0x65, 0x22));
         let consumed_a = match &ed.doc.find(src).unwrap().kind {
             ObjectKind::Image(i) => i.consumed_mask.as_ref().unwrap().iter().filter(|&&v| v == 255).count(),
             _ => unreachable!(),
@@ -759,6 +870,93 @@ mod tests {
         assert!(matches!(&ed.doc.find(src).unwrap().kind, ObjectKind::Image(i) if i.consumed_mask.is_none()));
         assert_eq!(ed.undo().as_deref(), Some("Reset Extracted Mask"));
         assert!(matches!(&ed.doc.find(src).unwrap().kind, ObjectKind::Image(i) if i.consumed_mask.is_some()));
+    }
+
+    fn picture(ed: &mut Editor, layer: LayerId) -> ObjectId {
+        let img = ImageData {
+            encoded: SharedBytes::default(),
+            width_px: 10,
+            height_px: 10,
+            rect: [0.0, 0.0, 100.0, 100.0],
+            consumed_mask: None,
+            crop_rect: None,
+        };
+        let o = Object::image("Catalog", layer, img);
+        let id = o.id;
+        ed.doc.objects.push(o);
+        id
+    }
+
+    fn square_mask(x0: usize, x1: usize) -> Vec<bool> {
+        (0..100).map(|i| (x0..x1).contains(&(i % 10)) && (x0..x1).contains(&(i / 10))).collect()
+    }
+
+    #[test]
+    fn extract_pins_source_below_vectors_and_appends_to_existing_layer() {
+        let mut ed = Editor::new(Document::default());
+        let base_layer = ed.doc.default_layer();
+        // A vector shape drawn before the image is placed would otherwise sit under it.
+        let rect = ed.add(Object::path("Earlier", base_layer, Rect::new(0.0, 0.0, 5.0, 5.0).to_path(0.0)));
+        let src = picture(&mut ed, base_layer);
+        assert!(ed.doc.index_of(src) > ed.doc.index_of(rect));
+
+        let red = Rgba::rgb(200, 30, 30);
+        let sq1 = Rect::new(0.0, 0.0, 3.0, 3.0).to_path(0.0);
+        let (layer, first) = ed.extract_to_layer(src, &[sq1], (10, 10), &square_mask(0, 3), 0, "Red", red).unwrap();
+        assert_eq!(ed.doc.index_of(src), Some(0), "source image is pinned to the back");
+        assert_eq!(ed.layer_matching_color(Rgba::rgb(205, 25, 35), 10), Some(layer));
+        assert_eq!(ed.layer_matching_color(Rgba::rgb(0, 0, 255), 10), None);
+
+        // Second red piece appended to the same layer: no new layer, same layer id on the object.
+        let sq2 = Rect::new(6.0, 6.0, 9.0, 9.0).to_path(0.0);
+        let opts = ExtractOptions { target: ExtractTarget::Append(layer), dilate_px: 0, base: false };
+        let (l2, second) = ed.extract_with(src, &[sq2], (10, 10), &square_mask(6, 9), "Red piece", red, opts).unwrap();
+        assert_eq!(l2, layer);
+        assert_eq!(ed.doc.layers.len(), 2);
+        assert_eq!(ed.doc.find(second).unwrap().layer, layer);
+        assert!(ed.doc.index_of(second) > ed.doc.index_of(first));
+        assert_eq!(ed.doc.index_of(src), Some(0));
+        assert_eq!(ed.selection, vec![src]);
+
+        // Outer base slides directly above the image, beneath earlier extractions.
+        let blk = Rgba::rgb(40, 40, 40);
+        let all = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.0);
+        let opts = ExtractOptions { target: ExtractTarget::NewLayer, dilate_px: 0, base: true };
+        let (_, base_obj) = ed.extract_with(src, &[all], (10, 10), &[false; 100], "Base", blk, opts).unwrap();
+        assert_eq!(ed.doc.index_of(base_obj), Some(1));
+
+        // A vanished layer is rejected without recording history.
+        let n = ed.doc.objects.len();
+        let opts = ExtractOptions { target: ExtractTarget::Append(Uuid::new_v4()), dilate_px: 0, base: false };
+        assert!(ed.extract_with(src, &[Rect::new(0.0, 0.0, 1.0, 1.0).to_path(0.0)], (10, 10), &[false; 100], "x", red, opts).is_err());
+        assert_eq!(ed.doc.objects.len(), n);
+
+        // Undo restores the earlier z-order too.
+        ed.undo();
+        ed.undo();
+        ed.undo();
+        assert!(ed.doc.index_of(src) > ed.doc.index_of(rect));
+    }
+
+    #[test]
+    fn knockout_background_consumes_pixels_once_and_is_undoable() {
+        let mut ed = Editor::new(Document::default());
+        let layer = ed.doc.default_layer();
+        let src = picture(&mut ed, layer);
+        let mut bg = vec![0u8; 100];
+        (0..100).filter(|i| i % 10 == 0 || i / 10 == 0).for_each(|i| bg[i] = 1);
+        let n = ed.knockout_background(src, &bg).unwrap();
+        assert_eq!(n, 19);
+        let consumed = |ed: &Editor| match &ed.doc.find(src).unwrap().kind {
+            ObjectKind::Image(i) => i.consumed_mask.as_ref().map_or(0, |m| m.iter().filter(|&&v| v == 255).count()),
+            _ => 0,
+        };
+        assert_eq!(consumed(&ed), 19);
+        assert!(ed.knockout_background(src, &bg).is_err(), "nothing new to knock out");
+        assert!(ed.knockout_background(src, &bg[..50]).is_err());
+        assert!(ed.knockout_background(Uuid::new_v4(), &bg).is_err());
+        assert_eq!(ed.undo().as_deref(), Some("Knockout Background"));
+        assert_eq!(consumed(&ed), 0);
     }
 
     #[test]

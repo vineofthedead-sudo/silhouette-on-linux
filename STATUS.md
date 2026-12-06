@@ -1,7 +1,7 @@
 # Project Status
 
-A snapshot of what has been verified and how. Last updated with the V5-style
-tool rail, collapsible right dock and mocked Send panel.
+A snapshot of what has been verified and how. Last updated with paper-piecing
+Extract to Layer, white-background knockout and multi-tab documents.
 
 ## Summary
 
@@ -11,6 +11,8 @@ tool rail, collapsible right dock and mocked Send panel.
 | V5 tool rail and dock | Working | `Edit Points`, `Knife`, `Eraser`, and `Auto-Trace` unit-tested in `ss-geom` and `ss-doc`; wired in `ss-app` |
 | Text tool | Working | `ss-text` unit tests; created, edited and restyled in the GUI |
 | Images, background, Auto-Trace | Working | Real-file tests (612 placed images in 137 files); Gaussian pre-smoothed (`Scale`) sub-pixel Marching Squares, `Trace & Detach`, Magic Wand (`W`), interactive `Crop Image`, and non-destructive `Extract to Layer` (`consumed_mask`) tested in `ss-geom` and `ss-doc` |
+| Paper-piecing Extract to Layer | Working | `Style::paper` fills (opaque sampled colour + 0.55× darker outline), `ExtractTarget::{NewLayer, Append}`, source pinned to back, base layer under earlier layers, `Editor::knockout_background` + `ss_geom::trace::exterior_background_mask`; unit-tested in `ss-geom`, `ss-doc`, `ss-app` (`trace_panel` tests) |
+| Multi-tab documents | Working | `ss-app::workspace` (`Workspace`, `DocumentTab`): per-tab editor, paths, viewport and mat; open-into-tab / replace blank Untitled; dirty close and quit prompts; unit-tested without a display |
 | `.studio3` / `.studio` reading | Stable | 178 real-world and 39 stock files parsed; gradients, patterns, strokes, and thumbnail fidelity verified against embedded previews |
 | `.craft` read/write | Working | Round-trip tests; checked against the companion project's own code |
 | SVG / DXF | Stable | Round-trip tests |
@@ -38,10 +40,12 @@ mode, and double-clicking again returns to Select.
 | Eraser | X | Working: Round or Square brush (`Tool Options` radius/shape); subtracts swept brush via `i_overlay` preserving `EvenOdd` holes and trimming open paths as one undo step (`ss_geom::tools::erase`) |
 | Magic Wand | W | Working: click placed image to select matching colors (`Tolerance` 0–100, `Contiguous` toggle, `Shift+Click` add, `Alt+Click` subtract, `Invert Selection`), live highlight + marching-ants contour preview, `Crop Image`, `Reset Extracted Mask`, `Extract to Layer` / `Extract Outer Base Layer`, `Trace Selection`, `Trace Outer Edge`, and `Trace & Detach` |
 
-The right dock is a set of collapsible panels: Tool Options (contextual for Edit Points, Knife, Eraser, Magic Wand), Page Setup (open), Send (open), Auto-Trace, Properties (with Transform X/Y/W/H, aspect lock, Rotate, Flip H/V), Replicate (directional duplicate, mirror copy, row/col, grid array, Fill Page), and Layers.
+The right dock is a set of collapsible panels: Tool Options (contextual for Edit Points, Knife, Eraser, and the Magic Wand's `Tolerance` / `Contiguous` / `Invert` / `Clear Selection`), Page Setup (open), Send (open), Auto-Trace & Magic Wand (one shared panel for smoothing, extraction, knockout and tracing; it opens when `W` is picked), Properties (with Transform X/Y/W/H, aspect lock, Rotate, Flip H/V), Replicate (directional duplicate, mirror copy, row/col, grid array, Fill Page), and Layers.
 
 - **Auto-Trace & Iterative Layer Extraction**: traces any selected placed raster image into `kurbo::BezPath` cut contours (`ss_geom::trace::trace_rgba`), with interactive `Crop Image` (draggable amber handles), `Threshold`, `Image smoothing (Scale)` Gaussian pre-filter (`0.0–4.0 px`), `Corner smoothing`, speck-area filter, invert toggle, live canvas preview (`All lines` / `Outer edge`), `Extract to Layer` / `Extract Outer Base Layer` (creates a sampled-color layer and punches extracted pixels into the image's non-destructive `consumed_mask` with optional 1 px dilation in one undo step), `Reset Extracted Mask`, and `Trace` / `Trace Outer Edge` / `Trace & Detach`.
 
+- **Paper-piecing layers**: `Extract to Layer` / `Extract Outer Base Layer` now create opaque, colour-filled shapes with a thin darker cut outline (the layer's colour is the sampled colour). The `Paper layers` dropdown chooses `New Layer`, `Append to Active Layer` or `Append to Matching-Color Layer` (existing layer whose colour is within 24 per channel); `Shift`+Extract always appends to the active layer. The source image is moved to the back of the z-order (kept selectable so the Magic Wand keeps working) and the outer base layer slots just above it. `Knockout White Background` flood-fills near-white or transparent pixels connected to the image border into `consumed_mask` at full resolution (`White tolerance` 0–80; enclosed whites stay; one undo step); the `Auto` toggle (off by default) does this once per image when it is picked.
+- **Document tabs**: the tab bar sits above the canvas with the file name, `•` when unsaved, `×` to close and `+` / `Ctrl+T` for a 12 × 12 in mat (`Ctrl+N` uses the default media; `Ctrl+W` closes). Each tab keeps its own `Editor`, source/project path, active layer, mat and pan/zoom. Opened files go into a new tab, or replace a blank unmodified `Untitled` tab, and re-opening an open file just switches to it. Imported formats keep their filename stem as the default `Save` / `Export` name. Closing a dirty tab, or the window with unsaved tabs, asks "Save changes to '<name>' before closing?" with `Save`, `Don't Save` and `Cancel` (one prompt per dirty tab when quitting).
 - **Page Setup**: cutting mat selection (None, Cameo 12 × 12, Cameo 12 × 24,
   Portrait 8 × 12, Cameo Plus 15 × 15, Cameo Pro 24 × 24, Curio 8.5 × 6, Curio 8.5 × 12;
   session-only display that does not alter media size), media size presets,
@@ -74,7 +78,8 @@ The right dock is a set of collapsible panels: Tool Options (contextual for Edit
   pass; `SharedBytes` (`Arc<[u8]>`) sharing reduced `user_fixtures_parse` peak RSS
   from ~6.6 GB to ~655 MB. `ss-device` was excluded during UI work so no live USB
   enumeration runs.
-- `cargo clippy --workspace --all-targets`: no warnings.
+- `cargo clippy --workspace --all-targets -- -D warnings`: no warnings.
+- Headless GUI smoke launch under `xvfb-run` with an SVG argument ran 10 s without a panic; tab clicks, the close prompt and the paper-layer look were not exercised in a live window (see the QA checklist).
 - Real-file tests read the stock files from `SS_STOCK_DIR` and the extra
   fixtures from `SS_FIXTURES_DIR`; they skip themselves when the folders are
   absent.

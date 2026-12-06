@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Key, KeyboardShortcut, Modifiers, ViewportCommand};
 use ss_config::{AppPaths, Settings, Theme, Units};
-use ss_doc::{Align, CutAction, Document, Editor, ImageData, LayerId, Object, ObjectId, ObjectKind, Page, TextData, ToolState};
+use ss_doc::{Align, CutAction, Document, ImageData, Object, ObjectId, ObjectKind, Page, TextData, ToolState};
 use ss_geom::{Affine, Point, Vec2};
 use ss_geom::offset::Join;
 
@@ -12,6 +12,7 @@ use crate::canvas::{Canvas, Tool, tool_key};
 use crate::panels;
 use crate::mock_send::MockSendPanel;
 use crate::trace_panel::TracePanel;
+use crate::workspace::{CloseStep, DocumentTab, NEW_MAT_MEDIA, TabId, Workspace};
 
 const OPEN_EXTENSIONS: &[&str] = &["studio3", "studio", "svg", "svgz", "dxf", "craft", "ssrs"];
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg"];
@@ -21,7 +22,13 @@ const PASTE_OFFSET_MM: f64 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
+    /// New tab with the default media from the settings.
     New,
+    /// New 12 × 12 in mat in a new tab.
+    NewMat,
+    CloseActiveTab,
+    CloseTab(TabId),
+    SwitchTab(usize),
     Open,
     OpenRecent(usize),
     Import,
@@ -73,6 +80,13 @@ pub enum Action {
     About,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CloseAnswer {
+    Save,
+    Discard,
+    Cancel,
+}
+
 struct OffsetDialog {
     distance: f64,
     join: Join,
@@ -89,18 +103,14 @@ struct TextDialog {
 pub struct StudioApp {
     paths: Option<AppPaths>,
     settings: Settings,
-    editor: Editor,
-    file: Option<PathBuf>,
+    ws: Workspace,
+    last_active: TabId,
     canvas: Canvas,
     tool_state: ToolState,
     send: MockSendPanel,
     trace: TracePanel,
-    active_layer: LayerId,
     status: String,
     clipboard: Vec<Object>,
-    /// An action waiting for the "save changes?" answer.
-    confirm: Option<Action>,
-    force_discard: bool,
     allow_close: bool,
     offset: Option<OffsetDialog>,
     text: Option<TextDialog>,
@@ -109,6 +119,8 @@ pub struct StudioApp {
     last_text: TextData,
     about: bool,
     last_title: String,
+    /// Expands the Auto-Trace & Magic Wand panel on the next frame.
+    open_trace_panel: bool,
 }
 
 fn shortcut(m: Modifiers, k: Key) -> KeyboardShortcut {
@@ -126,6 +138,8 @@ fn shortcuts() -> Vec<(KeyboardShortcut, Action)> {
         (shortcut(c, Key::S), Action::Save),
         (shortcut(c, Key::O), Action::Open),
         (shortcut(c, Key::N), Action::New),
+        (shortcut(c, Key::T), Action::NewMat),
+        (shortcut(c, Key::W), Action::CloseActiveTab),
         (shortcut(c, Key::I), Action::Import),
         (shortcut(c, Key::Q), Action::Quit),
         (shortcut(cs, Key::A), Action::SelectNone),
@@ -162,18 +176,15 @@ impl StudioApp {
         let doc = Document { page: Page::preset(&settings.default_media).unwrap_or_default(), ..Document::default() };
         let mut app = Self {
             paths,
-            active_layer: doc.default_layer(),
-            editor: Editor::new(doc),
+            ws: Workspace::new(doc, &settings.default_media, settings.curve_tolerance_mm),
+            last_active: 1,
             settings,
-            file: None,
             canvas: Canvas::default(),
             tool_state: ToolState::default(),
             send: MockSendPanel::default(),
             trace: TracePanel::default(),
             status,
             clipboard: Vec::new(),
-            confirm: None,
-            force_discard: false,
             allow_close: false,
             offset: None,
             text: None,
@@ -181,10 +192,11 @@ impl StudioApp {
             last_text: TextData { font_family: "DejaVu Sans".into(), ..TextData::default() },
             about: false,
             last_title: String::new(),
+            open_trace_panel: false,
         };
-        app.editor.tolerance = app.settings.curve_tolerance_mm;
         app.apply_theme(&cc.egui_ctx);
-        app.canvas.fit_to(app.canvas.fit_rect(app.editor.doc.page.rect()));
+        let page = app.ws.tab().editor.doc.page.rect();
+        app.canvas.fit_to(app.canvas.fit_rect(page));
         if let Some(f) = file {
             app.open_path(f);
         }
@@ -207,24 +219,14 @@ impl StudioApp {
         }
     }
 
-    fn set_document(&mut self, doc: Document, file: Option<PathBuf>) {
-        self.active_layer = doc.default_layer();
-        self.editor = Editor::new(doc);
-        self.editor.tolerance = self.settings.curve_tolerance_mm;
-        self.file = file;
-        self.tool_state.cancel();
-        self.canvas.cancel_interaction();
-        self.canvas.overlay.clear();
-        self.canvas.trace_preview.clear();
-        self.canvas.clear_wand_overlay();
-        self.canvas.crop_image = None;
-        self.trace.reset();
-        let page = self.canvas.fit_rect(self.editor.doc.page.rect());
-        let r = self.editor.doc.bounds().map_or(page, |b| b.union(page));
-        self.canvas.fit_to(r);
-    }
-
+    /// Opens a file in a new tab (or in place of a blank unmodified `Untitled` tab). A file that is
+    /// already open is just brought to the front.
     fn open_path(&mut self, path: PathBuf) {
+        if let Some(i) = self.ws.find_by_path(&path) {
+            self.ws.switch_to(&mut self.canvas, i);
+            self.status = format!("{} is already open", display_name(&path));
+            return;
+        }
         match ss_formats::open(&path) {
             Ok(doc) => {
                 let n = doc.objects.len();
@@ -233,7 +235,9 @@ impl StudioApp {
                 self.save_settings();
                 self.status = format!("Opened {} ({n} objects)", display_name(&path));
                 // Only native projects are saved back in place; other formats are imported.
-                self.set_document(doc, native.then_some(path));
+                self.ws.open_document(&mut self.canvas, doc, path.clone(), native.then_some(path));
+                self.tool_state.cancel();
+                self.trace.reset();
             }
             Err(e) => self.status = format!("Could not open {}: {e}", display_name(&path)),
         }
@@ -255,27 +259,26 @@ impl StudioApp {
     }
 
     fn default_name(&self, ext: &str) -> String {
-        let stem = self.file.as_deref().and_then(Path::file_stem).map_or("Untitled".into(), |s| s.to_string_lossy().into_owned());
-        format!("{stem}.{ext}")
+        format!("{}.{ext}", self.ws.tab().stem())
     }
 
     fn save(&mut self, as_new: bool) -> bool {
         let native = ss_doc::NATIVE_EXTENSION;
-        let target = match &self.file {
-            Some(p) if !as_new => Some(p.clone()),
+        let target = match self.ws.tab().project.clone() {
+            Some(p) if !as_new => Some(p),
             _ => rfd::FileDialog::new().set_title("Save project").add_filter("Project", &[native]).set_file_name(self.default_name(native)).save_file(),
         };
         let Some(mut path) = target else { return false };
         if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case(native)) {
             path.set_extension(native);
         }
-        match ss_formats::save(&self.editor.doc, &path) {
+        match ss_formats::save(&self.ws.tab_mut().editor.doc, &path) {
             Ok(()) => {
-                self.editor.dirty = false;
+                self.ws.tab_mut().editor.dirty = false;
                 self.status = format!("Saved {}", display_name(&path));
                 self.settings.push_recent(path.clone());
                 self.save_settings();
-                self.file = Some(path);
+                self.ws.tab_mut().project = Some(path);
                 true
             }
             Err(e) => {
@@ -297,7 +300,7 @@ impl StudioApp {
         if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case(ext)) {
             path.set_extension(ext);
         }
-        self.status = match ss_formats::save(&self.editor.doc, &path) {
+        self.status = match ss_formats::save(&self.ws.tab_mut().editor.doc, &path) {
             Ok(()) => format!("Exported {}", display_name(&path)),
             Err(e) => format!("Export failed: {e}"),
         };
@@ -307,8 +310,8 @@ impl StudioApp {
         let Some(path) = self.pick_open_file("Import into the current design") else { return };
         match ss_formats::open(&path) {
             Ok(imported) => {
-                let layer = self.active_layer;
-                let r = self.editor.apply("Import", |d, sel| {
+                let layer = self.ws.tab_mut().active_layer;
+                let r = self.ws.tab_mut().editor.apply("Import", |d, sel| {
                     sel.clear();
                     for mut o in imported.objects {
                         o.reassign_ids();
@@ -319,7 +322,7 @@ impl StudioApp {
                     Ok(())
                 });
                 self.status = match r {
-                    Ok(()) => format!("Imported {} objects from {}", self.editor.selection.len(), display_name(&path)),
+                    Ok(()) => format!("Imported {} objects from {}", self.ws.tab_mut().editor.selection.len(), display_name(&path)),
                     Err(e) => e.to_string(),
                 };
             }
@@ -338,7 +341,7 @@ impl StudioApp {
                 return;
             }
         };
-        let page = &self.editor.doc.page;
+        let page = &self.ws.tab_mut().editor.doc.page;
         let m = page.margin_mm;
         let (mut w, mut h) = (f64::from(img.width_px) * 25.4 / IMAGE_DPI, f64::from(img.height_px) * 25.4 / IMAGE_DPI);
         let fit = ((page.width_mm - 2.0 * m) / w).min((page.height_mm - 2.0 * m) / h).min(1.0);
@@ -348,9 +351,9 @@ impl StudioApp {
         }
         img.rect = [0.0, 0.0, w, h];
         let name = path.file_stem().map_or("Image".into(), |s| s.to_string_lossy().into_owned());
-        let mut o = Object::image(name, self.active_layer, img);
+        let mut o = Object::image(name, self.ws.tab_mut().active_layer, img);
         o.transform = Affine::translate(Vec2::new(m, m));
-        self.editor.add(o);
+        self.ws.tab_mut().editor.add(o);
         self.status = format!("Placed {}", display_name(&path));
     }
 
@@ -393,11 +396,11 @@ impl StudioApp {
             }
         };
         let r = match target {
-            Some(id) => self.editor.update_text(id, data.clone(), layout.outlines),
+            Some(id) => self.ws.tab_mut().editor.update_text(id, data.clone(), layout.outlines),
             None => {
-                let mut o = Object::text(self.active_layer, data.clone(), layout.outlines);
+                let mut o = Object::text(self.ws.tab_mut().active_layer, data.clone(), layout.outlines);
                 o.transform = Affine::translate(at.to_vec2());
-                self.editor.add(o);
+                self.ws.tab_mut().editor.add(o);
                 Ok(())
             }
         };
@@ -413,13 +416,39 @@ impl StudioApp {
         true
     }
 
-    /// Returns false (and asks first) when unsaved changes would be lost.
-    fn may_discard(&mut self, a: Action) -> bool {
-        if self.editor.dirty && !std::mem::take(&mut self.force_discard) {
-            self.confirm = Some(a);
-            return false;
+    /// Starts closing the app: asks about each unsaved tab in turn, then closes the window.
+    fn begin_quit(&mut self, ctx: &egui::Context) {
+        if self.ws.request_quit(&mut self.canvas) == CloseStep::Done {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        true
+    }
+
+    /// Applies the answer to the "Save changes to '<name>' before closing?" prompt.
+    fn answer_close(&mut self, ctx: &egui::Context, answer: CloseAnswer) {
+        let Some(p) = self.ws.pending else { return };
+        match answer {
+            CloseAnswer::Cancel => {
+                self.ws.cancel_pending();
+                return;
+            }
+            CloseAnswer::Save => {
+                if self.ws.tab().id != p.tab
+                    && let Some(i) = self.ws.index_of(p.tab)
+                {
+                    self.ws.switch_to(&mut self.canvas, i);
+                }
+                // A cancelled or failed save keeps the prompt open.
+                if !self.save(false) {
+                    return;
+                }
+            }
+            CloseAnswer::Discard => {}
+        }
+        if self.ws.finish_pending(&mut self.canvas) == CloseStep::Done && p.quit {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
     }
 
     fn report<T>(&mut self, r: Result<T, ss_doc::EditError>) {
@@ -431,23 +460,31 @@ impl StudioApp {
     fn run(&mut self, a: Action, ctx: &egui::Context) {
         match a {
             Action::New => {
-                if self.may_discard(a) {
-                    let page = Page::preset(&self.settings.default_media).unwrap_or_default();
-                    self.set_document(Document { page, ..Document::default() }, None);
-                    self.status = "New design".into();
-                }
+                let media = self.settings.default_media.clone();
+                self.ws.new_tab(&mut self.canvas, &media);
+                self.status = "New design".into();
+            }
+            Action::NewMat => {
+                self.ws.new_tab(&mut self.canvas, NEW_MAT_MEDIA);
+                self.status = "New 12 × 12 in mat".into();
+            }
+            Action::CloseActiveTab => {
+                let id = self.ws.tab().id;
+                self.run(Action::CloseTab(id), ctx);
+            }
+            Action::CloseTab(id) => {
+                self.ws.request_close(&mut self.canvas, id);
+            }
+            Action::SwitchTab(i) => {
+                self.ws.switch_to(&mut self.canvas, i);
             }
             Action::Open => {
-                if self.may_discard(a)
-                    && let Some(p) = self.pick_open_file("Open")
-                {
+                if let Some(p) = self.pick_open_file("Open") {
                     self.open_path(p);
                 }
             }
             Action::OpenRecent(i) => {
-                if self.may_discard(a)
-                    && let Some(p) = self.settings.recent_files.get(i).cloned()
-                {
+                if let Some(p) = self.settings.recent_files.get(i).cloned() {
                     self.open_path(p);
                 }
             }
@@ -466,9 +503,9 @@ impl StudioApp {
                 if let Some(path) = rfd::FileDialog::new().set_title("Background image").add_filter("Images", IMAGE_EXTENSIONS).pick_file() {
                     match load_image(&path) {
                         Ok(mut img) => {
-                            let p = self.editor.doc.page.rect();
+                            let p = self.ws.tab_mut().editor.doc.page.rect();
                             img.rect = [p.x0, p.y0, p.x1, p.y1];
-                            let r = self.editor.set_background(Some(img));
+                            let r = self.ws.tab_mut().editor.set_background(Some(img));
                             self.report(r);
                         }
                         Err(e) => self.status = format!("Could not load {}: {e}", display_name(&path)),
@@ -476,27 +513,22 @@ impl StudioApp {
                 }
             }
             Action::ClearBackground => {
-                let r = self.editor.set_background(None);
+                let r = self.ws.tab_mut().editor.set_background(None);
                 self.report(r);
             }
-            Action::Quit => {
-                if self.may_discard(a) {
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
-            Action::Undo => match self.editor.undo() {
+            Action::Quit => self.begin_quit(ctx),
+            Action::Undo => match self.ws.tab_mut().editor.undo() {
                 Some(l) => self.status = format!("Undid {l}"),
                 None => self.status = "Nothing to undo".into(),
             },
-            Action::Redo => match self.editor.redo() {
+            Action::Redo => match self.ws.tab_mut().editor.redo() {
                 Some(l) => self.status = format!("Redid {l}"),
                 None => self.status = "Nothing to redo".into(),
             },
             Action::Copy | Action::Cut => {
-                self.clipboard = self.editor.selected().into_iter().cloned().collect();
+                self.clipboard = self.ws.tab_mut().editor.selected().into_iter().cloned().collect();
                 if a == Action::Cut {
-                    let r = self.editor.delete_selected();
+                    let r = self.ws.tab_mut().editor.delete_selected();
                     self.report(r);
                 }
             }
@@ -511,7 +543,7 @@ impl StudioApp {
                 }
                 // The next paste lands a further step away.
                 self.clipboard = objs.clone();
-                let r = self.editor.apply("Paste", |d, sel| {
+                let r = self.ws.tab_mut().editor.apply("Paste", |d, sel| {
                     *sel = objs.iter().map(|o| o.id).collect();
                     d.objects.extend(objs);
                     Ok(())
@@ -519,60 +551,60 @@ impl StudioApp {
                 self.report(r);
             }
             Action::Duplicate => {
-                let r = self.editor.duplicate_selected(Vec2::new(PASTE_OFFSET_MM, PASTE_OFFSET_MM));
+                let r = self.ws.tab_mut().editor.duplicate_selected(Vec2::new(PASTE_OFFSET_MM, PASTE_OFFSET_MM));
                 self.report(r);
             }
             Action::Delete => {
                 // With Edit Points, Delete removes the selected point instead of the whole path.
                 let node_deleted = self.tool_state.active() == Tool::EditPoints
-                    && self.canvas.delete_selected_node(&mut self.editor, &mut self.status);
+                    && self.canvas.delete_selected_node(&mut self.ws.tab_mut().editor, &mut self.status);
                 if !node_deleted {
-                    let r = self.editor.delete_selected();
+                    let r = self.ws.tab_mut().editor.delete_selected();
                     self.report(r);
                 }
             }
-            Action::SelectAll => self.editor.select_all(),
-            Action::SelectNone => self.editor.selection.clear(),
+            Action::SelectAll => self.ws.tab_mut().editor.select_all(),
+            Action::SelectNone => self.ws.tab_mut().editor.selection.clear(),
             Action::Group => {
-                let r = self.editor.group_selected();
+                let r = self.ws.tab_mut().editor.group_selected();
                 self.report(r);
             }
             Action::Ungroup => {
-                let r = self.editor.ungroup_selected();
+                let r = self.ws.tab_mut().editor.ungroup_selected();
                 self.report(r);
             }
             Action::MakeCompound => {
-                let r = self.editor.make_compound();
+                let r = self.ws.tab_mut().editor.make_compound();
                 self.report(r);
             }
             Action::ReleaseCompound => {
-                let r = self.editor.release_compound();
+                let r = self.ws.tab_mut().editor.release_compound();
                 self.report(r);
             }
             Action::Weld => {
-                let r = self.editor.weld();
+                let r = self.ws.tab_mut().editor.weld();
                 self.report(r);
             }
             Action::Subtract => {
-                let r = self.editor.subtract();
+                let r = self.ws.tab_mut().editor.subtract();
                 self.report(r);
             }
             Action::Intersect => {
-                let r = self.editor.intersect();
+                let r = self.ws.tab_mut().editor.intersect();
                 self.report(r);
             }
             Action::OffsetDialog => {
-                if self.editor.selection.is_empty() {
+                if self.ws.tab_mut().editor.selection.is_empty() {
                     self.status = ss_doc::EditError::EmptySelection.to_string();
                 } else {
                     self.offset = Some(OffsetDialog { distance: 2.0, join: Join::Round });
                 }
             }
-            Action::GroupByColor => match self.editor.group_by_color() {
+            Action::GroupByColor => match self.ws.tab_mut().editor.group_by_color() {
                 Ok(n) => self.status = format!("Made {n} colour group(s)"),
                 Err(e) => self.status = e.to_string(),
             },
-            Action::ConvertTextToPaths => match self.editor.convert_text_to_paths() {
+            Action::ConvertTextToPaths => match self.ws.tab_mut().editor.convert_text_to_paths() {
                 Ok(n) => self.status = format!("Converted {n} text object(s) to paths"),
                 Err(e) => self.status = e.to_string(),
             },
@@ -581,7 +613,8 @@ impl StudioApp {
                 self.open_text_dialog(None, Point::new(x, y), data);
             }
             Action::EditText => {
-                let found = self.editor.selection.first().and_then(|id| self.editor.doc.find(*id)).and_then(|o| match &o.kind {
+                let ed = &self.ws.tab().editor;
+                let found = ed.selection.first().and_then(|id| ed.doc.find(*id)).and_then(|o| match &o.kind {
                     ObjectKind::Text { data, .. } => Some((o.id, data.clone())),
                     _ => None,
                 });
@@ -591,39 +624,39 @@ impl StudioApp {
                 }
             }
             Action::FlipH => {
-                let r = self.editor.flip_selected(true);
+                let r = self.ws.tab_mut().editor.flip_selected(true);
                 self.report(r);
             }
             Action::FlipV => {
-                let r = self.editor.flip_selected(false);
+                let r = self.ws.tab_mut().editor.flip_selected(false);
                 self.report(r);
             }
             Action::Rotate(deg) => {
-                let r = self.editor.rotate_selected(deg);
+                let r = self.ws.tab_mut().editor.rotate_selected(deg);
                 self.report(r);
             }
             Action::Align(how) => {
-                let r = self.editor.align_selected(how);
+                let r = self.ws.tab_mut().editor.align_selected(how);
                 self.report(r);
             }
             Action::Distribute(h) => {
-                let r = self.editor.distribute_selected(h);
+                let r = self.ws.tab_mut().editor.distribute_selected(h);
                 self.report(r);
             }
             Action::Reorder { front, all } => {
-                let r = self.editor.reorder_selected(front, all);
+                let r = self.ws.tab_mut().editor.reorder_selected(front, all);
                 self.report(r);
             }
             Action::SetCut(c) => {
-                let r = self.editor.set_cut_action(c);
+                let r = self.ws.tab_mut().editor.set_cut_action(c);
                 self.report(r);
             }
-            Action::ZoomPage => self.canvas.fit_to(self.canvas.fit_rect(self.editor.doc.page.rect())),
+            Action::ZoomPage => self.canvas.fit_to(self.canvas.fit_rect(self.ws.tab_mut().editor.doc.page.rect())),
             Action::ZoomSelection => {
-                let ids = if self.editor.selection.is_empty() {
-                    self.editor.doc.objects.iter().map(|o| o.id).collect()
+                let ids = if self.ws.tab_mut().editor.selection.is_empty() {
+                    self.ws.tab_mut().editor.doc.objects.iter().map(|o| o.id).collect()
                 } else {
-                    self.editor.selection.clone()
+                    self.ws.tab_mut().editor.selection.clone()
                 };
                 if let Some(b) = self.canvas.bounds_of(&ids) {
                     self.canvas.fit_to(b.inflate(2.0, 2.0));
@@ -633,15 +666,16 @@ impl StudioApp {
             Action::ZoomIn => self.canvas.zoom_by(1.25),
             Action::ZoomOut => self.canvas.zoom_by(0.8),
             Action::Nudge(dx, dy) => {
-                if !self.editor.selection.is_empty() {
-                    let r = self.editor.move_selected(Vec2::new(dx, dy));
+                if !self.ws.tab_mut().editor.selection.is_empty() {
+                    let r = self.ws.tab_mut().editor.move_selected(Vec2::new(dx, dy));
                     self.report(r);
                 }
             }
             Action::SetTool(t) => {
-                self.canvas.abort_node_drag(&mut self.editor);
+                self.canvas.abort_node_drag(&mut self.ws.tab_mut().editor);
                 self.tool_state.set_active(t);
                 self.canvas.cancel_interaction();
+                self.open_trace_panel |= t == Tool::MagicWand;
                 if t == Tool::EditPoints {
                     self.status = "Edit Points: select one ungrouped path, then drag its points and handles".into();
                 }
@@ -683,8 +717,8 @@ impl StudioApp {
             .map(|(s, a)| (format!("{a:?}"), ui.ctx().format_shortcut(&s)))
             .rev()
             .collect();
-        let any = !self.editor.selection.is_empty();
-        let many = self.editor.selection.len() >= 2;
+        let any = !self.ws.tab_mut().editor.selection.is_empty();
+        let many = self.ws.tab_mut().editor.selection.len() >= 2;
         let item = |ui: &mut egui::Ui, label: &str, a: Action, enabled: bool, actions: &mut Vec<Action>| {
             let mut b = egui::Button::new(label);
             if let Some(s) = sc.get(&format!("{a:?}")) {
@@ -698,6 +732,7 @@ impl StudioApp {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 item(ui, "New", Action::New, true, actions);
+                item(ui, "New mat (12 × 12 in)", Action::NewMat, true, actions);
                 item(ui, "Open…", Action::Open, true, actions);
                 ui.menu_button("Open recent", |ui| {
                     if self.settings.recent_files.is_empty() {
@@ -720,13 +755,14 @@ impl StudioApp {
                 item(ui, "Export DXF…", Action::ExportDxf, true, actions);
                 item(ui, "Export Craft project…", Action::ExportCraft, true, actions);
                 ui.separator();
+                item(ui, "Close tab", Action::CloseActiveTab, true, actions);
                 item(ui, "Quit", Action::Quit, true, actions);
             });
             ui.menu_button("Edit", |ui| {
-                let undo = self.editor.history.undo_label().map_or("Undo".into(), |l| format!("Undo {l}"));
-                let redo = self.editor.history.redo_label().map_or("Redo".into(), |l| format!("Redo {l}"));
-                item(ui, &undo, Action::Undo, self.editor.history.can_undo(), actions);
-                item(ui, &redo, Action::Redo, self.editor.history.can_redo(), actions);
+                let undo = self.ws.tab_mut().editor.history.undo_label().map_or("Undo".into(), |l| format!("Undo {l}"));
+                let redo = self.ws.tab_mut().editor.history.redo_label().map_or("Redo".into(), |l| format!("Redo {l}"));
+                item(ui, &undo, Action::Undo, self.ws.tab_mut().editor.history.can_undo(), actions);
+                item(ui, &redo, Action::Redo, self.ws.tab_mut().editor.history.can_redo(), actions);
                 ui.separator();
                 item(ui, "Cut", Action::Cut, any, actions);
                 item(ui, "Copy", Action::Copy, any, actions);
@@ -749,7 +785,7 @@ impl StudioApp {
                 item(ui, "Offset…", Action::OffsetDialog, any, actions);
                 ui.separator();
                 item(ui, "Group by colour", Action::GroupByColor, true, actions);
-                item(ui, "Edit text…", Action::EditText, self.editor.selection.len() == 1, actions);
+                item(ui, "Edit text…", Action::EditText, self.ws.tab_mut().editor.selection.len() == 1, actions);
                 item(ui, "Convert text to path", Action::ConvertTextToPaths, any, actions);
                 ui.separator();
                 item(ui, "Flip horizontally", Action::FlipH, any, actions);
@@ -768,8 +804,8 @@ impl StudioApp {
                         item(ui, l, Action::Align(a), many, actions);
                     }
                     ui.separator();
-                    item(ui, "Distribute horizontally", Action::Distribute(true), self.editor.selection.len() >= 3, actions);
-                    item(ui, "Distribute vertically", Action::Distribute(false), self.editor.selection.len() >= 3, actions);
+                    item(ui, "Distribute horizontally", Action::Distribute(true), self.ws.tab_mut().editor.selection.len() >= 3, actions);
+                    item(ui, "Distribute vertically", Action::Distribute(false), self.ws.tab_mut().editor.selection.len() >= 3, actions);
                 });
                 ui.menu_button("Arrange", |ui| {
                     item(ui, "Bring to front", Action::Reorder { front: true, all: true }, any, actions);
@@ -816,38 +852,55 @@ impl StudioApp {
         });
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        if let Some(pending) = self.confirm {
+    fn tab_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::ScrollArea::horizontal().id_salt("tab-scroll").auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (i, t) in self.ws.tabs.iter().enumerate() {
+                    let label = if t.is_dirty() { format!("{} •", t.name()) } else { t.name() };
+                    let r = ui.add(egui::Button::selectable(i == self.ws.active, label));
+                    let r = match t.path() {
+                        Some(p) => r.on_hover_text(p.display().to_string()),
+                        None => r,
+                    };
+                    if r.clicked() {
+                        actions.push(Action::SwitchTab(i));
+                    }
+                    if r.middle_clicked() {
+                        actions.push(Action::CloseTab(t.id));
+                    }
+                    if ui.small_button("×").on_hover_text("Close tab (Ctrl+W)").clicked() {
+                        actions.push(Action::CloseTab(t.id));
+                    }
+                    ui.add_space(6.0);
+                }
+                if ui.button("+").on_hover_text("New 12 × 12 in mat (Ctrl+T)").clicked() {
+                    actions.push(Action::NewMat);
+                }
+            });
+        });
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(p) = self.ws.pending {
+            let name = self.ws.index_of(p.tab).map_or_else(String::new, |i| self.ws.tabs[i].name());
             let mut answer = None;
-            egui::Modal::new(egui::Id::unique("confirm-discard")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("confirm-close")).show(ctx, |ui| {
                 ui.heading("Save changes?");
-                ui.label("The design has unsaved changes.");
+                ui.label(format!("Save changes to '{name}' before closing?"));
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
-                        answer = Some(1);
+                        answer = Some(CloseAnswer::Save);
                     }
-                    if ui.button("Don't save").clicked() {
-                        answer = Some(2);
+                    if ui.button("Don't Save").clicked() {
+                        answer = Some(CloseAnswer::Discard);
                     }
                     if ui.button("Cancel").clicked() {
-                        answer = Some(0);
+                        answer = Some(CloseAnswer::Cancel);
                     }
                 });
             });
-            match answer {
-                Some(1) => {
-                    self.confirm = None;
-                    if self.save(false) {
-                        actions.push(pending);
-                    }
-                }
-                Some(2) => {
-                    self.confirm = None;
-                    self.force_discard = true;
-                    actions.push(pending);
-                }
-                Some(_) => self.confirm = None,
-                None => {}
+            if let Some(ans) = answer {
+                self.answer_close(ctx, ans);
             }
         }
         if let Some(dlg) = &mut self.offset {
@@ -878,7 +931,7 @@ impl StudioApp {
                 let (d, j) = (dlg.distance, dlg.join);
                 self.offset = None;
                 if ok {
-                    let r = self.editor.offset_selected(d, j);
+                    let r = self.ws.tab_mut().editor.offset_selected(d, j);
                     self.report(r);
                 }
             }
@@ -961,8 +1014,8 @@ impl StudioApp {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        let name = self.file.as_deref().and_then(Path::file_name).map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
-        let title = format!("{}{} — Silhouette Studio", name, if self.editor.dirty { " *" } else { "" });
+        let tab = self.ws.tab();
+        let title = format!("{}{} — Silhouette Studio", tab.name(), if tab.is_dirty() { " *" } else { "" });
         if title != self.last_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.last_title = title;
@@ -984,7 +1037,8 @@ impl StudioApp {
                     actions.push(Action::ZoomPage);
                 }
                 ui.separator();
-                ui.label(format!("{} objects, {} selected", self.editor.doc.objects.len(), self.editor.selection.len()));
+                let ed = &self.ws.tab().editor;
+                ui.label(format!("{} objects, {} selected", ed.doc.objects.len(), ed.selection.len()));
                 ui.separator();
                 ui.add(egui::Label::new(&self.status).truncate());
             },
@@ -1025,9 +1079,9 @@ impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.editor.dirty && !self.allow_close {
+            if self.ws.dirty_count() > 0 && !self.allow_close {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.confirm = Some(Action::Quit);
+                self.begin_quit(&ctx);
             } else {
                 self.save_settings();
             }
@@ -1045,18 +1099,21 @@ impl eframe::App for StudioApp {
                 }
             }
         });
+        let mut save_settings = false;
         egui::Panel::right("side").default_size(300.0).min_size(240.0).show(ui, |ui| {
             ui.add_space(4.0);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let tool = self.tool_state.active();
+                let DocumentTab { editor, active_layer, .. } = self.ws.tab_mut();
+                let layer = *active_layer;
                 if matches!(tool, Tool::Eraser | Tool::Knife | Tool::EditPoints | Tool::MagicWand) {
                     egui::CollapsingHeader::new("Tool Options").default_open(true).show(ui, |ui| {
                         ui.weak(tool.hint());
                         if tool == Tool::EditPoints {
-                            self.canvas.edit_points_ui(ui, &mut self.editor, &mut self.status);
+                            self.canvas.edit_points_ui(ui, editor, &mut self.status);
                         }
                         if tool == Tool::MagicWand {
-                            self.trace.wand_ui(ui, &mut self.editor, self.active_layer, &mut self.canvas, &mut self.status);
+                            self.trace.wand_ui(ui, editor, &mut self.canvas);
                         }
                         if tool == Tool::Eraser {
                             ui.horizontal(|ui| {
@@ -1072,22 +1129,25 @@ impl eframe::App for StudioApp {
                     });
                 }
                 egui::CollapsingHeader::new("Page Setup").default_open(true).show(ui, |ui| {
-                    let change = panels::page(ui, &mut self.editor, &mut self.settings, &mut self.canvas.mat, &mut actions, &mut self.status);
-                    if change.settings {
-                        self.save_settings();
-                    }
+                    let change = panels::page(ui, editor, &mut self.settings, &mut self.canvas.mat, &mut actions, &mut self.status);
+                    save_settings |= change.settings;
                     if change.page {
-                        self.canvas.fit_to(self.canvas.fit_rect(self.editor.doc.page.rect()));
+                        self.canvas.fit_to(self.canvas.fit_rect(editor.doc.page.rect()));
                     }
                 });
                 egui::CollapsingHeader::new("Send").default_open(true).show(ui, |ui| {
-                    self.send.ui(ui, &self.editor, &mut self.status);
+                    self.send.ui(ui, editor, &mut self.status);
                 });
                 if let Some(overlay) = self.send.poll(&ctx, &mut self.status) {
                     self.canvas.overlay = overlay;
                 }
-                let trace_open = egui::CollapsingHeader::new("Auto-Trace").show(ui, |ui| {
-                    self.trace.ui(ui, &mut self.editor, self.active_layer, &mut self.canvas, &mut self.status);
+                // The Magic Wand shares this one panel with Auto-Trace; it opens when the wand is picked.
+                let mut trace_header = egui::CollapsingHeader::new("Auto-Trace & Magic Wand").id_salt("auto-trace");
+                if std::mem::take(&mut self.open_trace_panel) {
+                    trace_header = trace_header.open(Some(true));
+                }
+                let trace_open = trace_header.show(ui, |ui| {
+                    self.trace.ui(ui, editor, layer, &mut self.canvas, &mut self.status);
                 });
                 if trace_open.body_response.is_none()
                     && tool != Tool::MagicWand
@@ -1099,30 +1159,43 @@ impl eframe::App for StudioApp {
                     self.trace.reset();
                 }
                 egui::CollapsingHeader::new("Properties").show(ui, |ui| {
-                    let b = self.canvas.bounds_of(&self.editor.selection);
-                    panels::properties(ui, &mut self.editor, b, self.settings.units, &mut actions, &mut self.status);
+                    let b = self.canvas.bounds_of(&editor.selection);
+                    panels::properties(ui, editor, b, self.settings.units, &mut actions, &mut self.status);
                 });
                 egui::CollapsingHeader::new("Replicate").show(ui, |ui| {
-                    panels::replicate(ui, &mut self.editor, self.settings.units, &mut self.status);
+                    panels::replicate(ui, editor, self.settings.units, &mut self.status);
                 });
                 egui::CollapsingHeader::new("Layers").show(ui, |ui| {
-                    panels::layers(ui, &mut self.editor, &mut self.active_layer);
+                    panels::layers(ui, editor, active_layer);
                 });
             });
         });
+        if save_settings {
+            self.save_settings();
+        }
+        egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui, &mut actions));
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            self.canvas.show(ui, &mut self.editor, &mut self.tool_state, &self.settings, self.active_layer, &mut actions, &mut self.status);
+            let DocumentTab { editor, active_layer, .. } = self.ws.tab_mut();
+            self.canvas.show(ui, editor, &mut self.tool_state, &self.settings, *active_layer, &mut actions, &mut self.status);
         });
         if let Some((pos, add, sub)) = self.canvas.wand_click.take() {
-            self.trace.handle_wand_click(&ctx, pos, add, sub, &mut self.editor, &mut self.canvas, &mut self.status);
+            let editor = &mut self.ws.tab_mut().editor;
+            self.trace.handle_wand_click(&ctx, pos, add, sub, editor, &mut self.canvas, &mut self.status);
         }
 
-        self.dialogs(&ctx, &mut actions);
+        self.dialogs(&ctx);
         for a in actions {
             self.run(a, &ctx);
         }
-        if self.editor.doc.layer(self.active_layer).is_none() {
-            self.active_layer = self.editor.doc.default_layer();
+        let tab = self.ws.tab_mut();
+        if tab.editor.doc.layer(tab.active_layer).is_none() {
+            tab.active_layer = tab.editor.doc.default_layer();
+        }
+        let active = tab.id;
+        if active != self.last_active {
+            self.last_active = active;
+            self.tool_state.cancel();
+            self.trace.reset();
         }
         self.update_title(&ctx);
     }

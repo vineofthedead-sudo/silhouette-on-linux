@@ -34,6 +34,8 @@ protocol — no Windows, no Wine, no virtual machine.
 | Raster images & Auto-Trace | ✅ Implemented | PNG/JPEG placement and rendering, images embedded in `.studio3` and `.craft` files, page background image, and Auto-Trace (`Trace` & `Trace Outer Edge` with threshold, smoothing, and live preview) |
 | Knife & Eraser tools | ✅ Implemented | Straight (`Shift`-snap) / freehand (`Ctrl`-drag) Knife slicing; Round / Square brush Eraser subtraction preserving `EvenOdd` holes |
 | Auto-Trace, Magic Wand (`W`) & Extract to Layer | ✅ Implemented | Interactive `Crop Image`, Gaussian pre-smoothed (`Scale`) sub-pixel Marching Squares + Bézier fitting, Magic Wand (`Shift` add, `Alt` subtract, `Contiguous`, `Invert`), non-destructive `Extract to Layer` / `Extract Outer Base Layer` (`consumed_mask` punch-out + `Reset Extracted Mask`), and `Trace & Detach` |
+| Paper-piecing workflow | ✅ Implemented | `Extract to Layer` fills each piece with its sampled colour plus a thin darker cut outline, so stacked layers read like coloured cardstock; target `New Layer`, `Append to Active Layer` (or `Shift`+Extract), or `Append to Matching-Color Layer`; the source image is pinned to the back; `Knockout White Background` (optional auto) hides the outer white; Magic Wand and Auto-Trace share one panel |
+| Multi-tab documents | ✅ Implemented | One tab per design with its own undo history, layers, mat and pan/zoom; `•` marks unsaved changes, `×` / `Ctrl+W` closes, `+` / `Ctrl+T` adds a 12 × 12 in mat; closing a dirty tab or the window asks *Save changes to '<name>' before closing?* |
 | Warp / nest tools | ❌ Not yet implemented | |
 | `.studio3` / `.studio` read | ✅ Implemented | Validated against 178 real-world and 39 stock files, including solid/gradient/pattern fills, strokes, placed images, and embedded preview fidelity |
 | `.studio3` / `.studio` write | ❌ Not yet implemented | Use the native `.ssrs` project format, `.craft`, or SVG/DXF export |
@@ -175,6 +177,14 @@ path on the canvas), or a `.gpgl` file for later use.
 - **Text:** pick the Text tool (`T`), click where the text should start, and
   choose the font and style. Select a text object and use *Edit text…* to change
   it, or *Convert to path* to weld and edit the letters.
+- **Tabs:** every opened file gets its own tab (a blank unmodified *Untitled* tab
+  is reused). `Ctrl+T` or `+` opens a new 12 × 12 in mat, `Ctrl+W` or `×`
+  closes a tab. Imported files keep their name for *Save* and *Export*.
+- **Paper piecing:** place a picture, optionally *Knockout White Background*,
+  click a colour with the Magic Wand (`W`), then *Extract to Layer* (`Shift`
+  appends to the active layer). Each extraction becomes a filled, outlined
+  paper layer above the picture. Repeat per colour; *Extract Outer Base Layer*
+  adds the backing shape underneath.
 - **Images:** *File → Place image…* adds a PNG or JPEG. The *Page* tab sets a
   background image. Images are shown and exported but never cut.
 - **Print & Cut (experimental):** turn on *Registration marks* in the *Page*

@@ -623,6 +623,52 @@ pub fn dilate_mask(mask: &[bool], width: usize, height: usize, radius: usize) ->
     out
 }
 
+/// Marks the exterior near-white background of an RGBA bitmap: pixels connected (4-neighbour) to
+/// the image border through pixels that are transparent (`alpha < 16`) or whose red, green and blue
+/// are all at least `min_channel`. White regions enclosed by artwork stay unmarked.
+pub fn exterior_background_mask(rgba: &[u8], width: usize, height: usize, min_channel: u8) -> Vec<bool> {
+    let total = width * height;
+    if width == 0 || height == 0 || rgba.len() < total * 4 {
+        return vec![false; total];
+    }
+    let is_bg = |i: usize| {
+        let p = i * 4;
+        rgba[p + 3] < 16 || (rgba[p] >= min_channel && rgba[p + 1] >= min_channel && rgba[p + 2] >= min_channel)
+    };
+    let mut out = vec![false; total];
+    let mut stack = Vec::new();
+    let seed = |i: usize, out: &mut [bool], stack: &mut Vec<usize>| {
+        if !out[i] && is_bg(i) {
+            out[i] = true;
+            stack.push(i);
+        }
+    };
+    for x in 0..width {
+        seed(x, &mut out, &mut stack);
+        seed((height - 1) * width + x, &mut out, &mut stack);
+    }
+    for y in 0..height {
+        seed(y * width, &mut out, &mut stack);
+        seed(y * width + width - 1, &mut out, &mut stack);
+    }
+    while let Some(i) = stack.pop() {
+        let (x, y) = (i % width, i / width);
+        if x > 0 {
+            seed(i - 1, &mut out, &mut stack);
+        }
+        if x + 1 < width {
+            seed(i + 1, &mut out, &mut stack);
+        }
+        if y > 0 {
+            seed(i - width, &mut out, &mut stack);
+        }
+        if y + 1 < height {
+            seed(i + width, &mut out, &mut stack);
+        }
+    }
+    out
+}
+
 /// Computes the average RGB color of all `mask == true` opaque pixels in `rgba`.
 pub fn sample_average_rgb(rgba: &[u8], width: usize, height: usize, mask: &[bool]) -> Option<[u8; 3]> {
     let total = width * height;
@@ -965,5 +1011,33 @@ mod tests {
 
         // sample_average_rgb returns the exact red color of square 1.
         assert_eq!(sample_average_rgb(&rgba, 20, 20, &mask), Some([220, 30, 30]));
+    }
+
+    #[test]
+    fn exterior_background_mask_keeps_enclosed_white() {
+        // 12x12 white page with a red ring (3..9) that encloses a white 4x4 core (4..8).
+        let mut rgba = vec![255u8; 12 * 12 * 4];
+        for y in 3..9 {
+            for x in 3..9 {
+                let inner = (4..8).contains(&x) && (4..8).contains(&y);
+                if !inner {
+                    let i = (y * 12 + x) * 4;
+                    rgba[i..i + 4].copy_from_slice(&[200, 20, 20, 255]);
+                }
+            }
+        }
+        let bg = exterior_background_mask(&rgba, 12, 12, 235);
+        assert!(bg[0] && bg[11 * 12 + 11]);
+        assert!(!bg[5 * 12 + 5], "white enclosed by the ring is not exterior");
+        assert!(!bg[3 * 12 + 3], "red is never background");
+        assert_eq!(bg.iter().filter(|&&b| b).count(), 144 - 36);
+
+        // A stricter threshold treats off-white as artwork; transparent pixels always count.
+        let mut off = vec![240u8; 4 * 4 * 4];
+        off.chunks_mut(4).for_each(|p| p[3] = 255);
+        assert!(exterior_background_mask(&off, 4, 4, 250).iter().all(|&b| !b));
+        off[3] = 0;
+        assert!(exterior_background_mask(&off, 4, 4, 250)[0]);
+        assert!(exterior_background_mask(&[], 0, 0, 235).is_empty());
     }
 }

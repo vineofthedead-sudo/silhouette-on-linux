@@ -31,6 +31,18 @@ impl Rgba {
         Self { r: q(c[0]), g: q(c[1]), b: q(c[2]), a: q(c[3]) }
     }
 
+    /// This colour with each channel scaled by `factor` (0..=1), keeping alpha.
+    pub fn darker(self, factor: f32) -> Self {
+        let f = factor.clamp(0.0, 1.0);
+        let q = |v: u8| (f32::from(v) * f).round() as u8;
+        Self { r: q(self.r), g: q(self.g), b: q(self.b), a: self.a }
+    }
+
+    /// Squared-distance-free closeness test: every channel within `tol`.
+    pub fn is_near(self, other: Rgba, tol: u8) -> bool {
+        self.r.abs_diff(other.r) <= tol && self.g.abs_diff(other.g) <= tol && self.b.abs_diff(other.b) <= tol
+    }
+
     pub fn to_hex(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
@@ -166,6 +178,13 @@ pub struct Style {
     /// Dash lengths in mm (`[cut, gap, ...]`). Empty means solid.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dash_mm: Vec<f64>,
+}
+
+impl Style {
+    /// Look of a paper-piecing layer: opaque cardstock fill with a thin darker cut outline.
+    pub fn paper(color: Rgba) -> Self {
+        Self { stroke: color.darker(0.55), stroke_width_mm: 0.2, fill: Some(Rgba::rgb(color.r, color.g, color.b)), ..Self::default() }
+    }
 }
 
 impl Default for Style {
