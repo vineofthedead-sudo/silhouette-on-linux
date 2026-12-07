@@ -40,17 +40,42 @@ pub enum WandMode {
     Subtract,
 }
 
+/// How the Magic Wand reads a pixel's colour before comparing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WandSample {
+    /// The exact pixel value.
+    #[default]
+    Point,
+    /// The alpha-weighted mean of the pixel and its 8 neighbours, which evens out paper grain and
+    /// print noise (and softens edges by about one pixel).
+    Average3x3,
+}
+
+impl WandSample {
+    pub const ALL: [WandSample; 2] = [WandSample::Point, WandSample::Average3x3];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WandSample::Point => "Point Sample",
+            WandSample::Average3x3 => "3x3 Average",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WandOptions {
-    /// Color matching tolerance in `0.0..=100.0` (normalized 4-channel RGBA Euclidean distance).
+    /// Colour matching tolerance in `0.0..=100.0`. It scales the perceptual (OKLab) distance, where
+    /// 100 equals the distance between pure black and pure white.
     pub tolerance: f64,
     /// When true, flood-fills only 4-connected pixels from the seed; when false, selects globally.
     pub contiguous: bool,
+    /// Whether the seed colour and each candidate pixel are read as a point or a 3x3 average.
+    pub sample: WandSample,
 }
 
 impl Default for WandOptions {
     fn default() -> Self {
-        Self { tolerance: 24.0, contiguous: true }
+        Self { tolerance: 10.0, contiguous: true, sample: WandSample::Point }
     }
 }
 
@@ -473,30 +498,118 @@ pub fn trace_soft_mask(mask: &[bool], width: usize, height: usize, opts: &TraceO
     loops.iter().map(|l| to_path(l, opts.smoothing, true)).collect()
 }
 
+/// Reads the colour the Magic Wand compares against at `pos` (RGBA, straight alpha). Returns
+/// transparent black for an out-of-range position.
+pub fn wand_sample_color(rgba: &[u8], width: usize, height: usize, pos: (usize, usize), sample: WandSample) -> [u8; 4] {
+    if width == 0 || height == 0 || pos.0 >= width || pos.1 >= height || rgba.len() < width * height * 4 {
+        return [0; 4];
+    }
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * width + x) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    if sample == WandSample::Point {
+        return px(pos.0, pos.1);
+    }
+    let mut premul = [0.0f64; 3];
+    let (mut alpha_sum, mut count) = (0.0f64, 0.0f64);
+    for y in pos.1.saturating_sub(1)..=(pos.1 + 1).min(height - 1) {
+        for x in pos.0.saturating_sub(1)..=(pos.0 + 1).min(width - 1) {
+            let p = px(x, y);
+            let a = f64::from(p[3]);
+            for (acc, &c) in premul.iter_mut().zip(&p[..3]) {
+                *acc += f64::from(c) * a;
+            }
+            alpha_sum += a;
+            count += 1.0;
+        }
+    }
+    if alpha_sum <= 0.0 {
+        return [0; 4];
+    }
+    let [r, g, b] = premul.map(|v| (v / alpha_sum).round().clamp(0.0, 255.0) as u8);
+    [r, g, b, (alpha_sum / count).round().clamp(0.0, 255.0) as u8]
+}
+
+/// OKLab chroma is weighted by this factor so hue differences count for more than raw lightness.
+/// Without it a dark navy and a black outline, which differ mainly in hue, read as near-identical.
+const WAND_CHROMA_WEIGHT: f64 = 2.0;
+
+/// A pixel prepared for perceptual comparison: OKLab `[L, a, b]` plus alpha in `0..=1`.
+#[derive(Clone, Copy)]
+struct WandColor {
+    lab: [f64; 3],
+    alpha: f64,
+}
+
+fn srgb_to_linear_table() -> [f64; 256] {
+    std::array::from_fn(|i| {
+        let c = i as f64 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    })
+}
+
+fn wand_color(lut: &[f64; 256], p: [u8; 4]) -> WandColor {
+    let (r, g, b) = (lut[usize::from(p[0])], lut[usize::from(p[1])], lut[usize::from(p[2])]);
+    let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+    let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+    let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+    WandColor {
+        lab: [
+            0.210_454_255_3 * l + 0.793_617_785 * m - 0.004_072_046_8 * s,
+            1.977_998_495_1 * l - 2.428_592_205 * m + 0.450_593_709_9 * s,
+            0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766 * s,
+        ],
+        alpha: f64::from(p[3]) / 255.0,
+    }
+}
+
+/// Squared perceptual distance. Colour only counts as far as both pixels are opaque, since the
+/// colour of a transparent pixel is meaningless; the alpha gap is added on its own.
+fn wand_distance2(a: WandColor, b: WandColor) -> f64 {
+    let dl = a.lab[0] - b.lab[0];
+    let da = a.lab[1] - b.lab[1];
+    let db = a.lab[2] - b.lab[2];
+    let dalpha = a.alpha - b.alpha;
+    let color_weight = a.alpha.min(b.alpha);
+    color_weight * (dl * dl + WAND_CHROMA_WEIGHT * WAND_CHROMA_WEIGHT * (da * da + db * db)) + dalpha * dalpha
+}
+
 /// Magic Wand color selection: flood-fills contiguous matching pixels (or all matching pixels when
-/// `opts.contiguous` is false) within `opts.tolerance` (`0..=100`).
+/// `opts.contiguous` is false) within `opts.tolerance` (`0..=100`) of the colour at `seed`.
 pub fn magic_wand_select(rgba: &[u8], width: usize, height: usize, seed: (usize, usize), opts: &WandOptions) -> Vec<bool> {
+    let target = wand_sample_color(rgba, width, height, seed, opts.sample);
+    magic_wand_select_color(rgba, width, height, seed, target, opts)
+}
+
+/// Like [`magic_wand_select`] but compares against an explicit `target` colour (for example one
+/// picked with the eyedropper). `seed` is where a contiguous fill starts.
+pub fn magic_wand_select_color(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    seed: (usize, usize),
+    target: [u8; 4],
+    opts: &WandOptions,
+) -> Vec<bool> {
     let total = width * height;
     let mut out = vec![false; total];
     if width == 0 || height == 0 || seed.0 >= width || seed.1 >= height || rgba.len() < total * 4 {
         return out;
     }
-    let sidx = (seed.1 * width + seed.0) * 4;
-    let (sr, sg, sb, sa) = (
-        f64::from(rgba[sidx]),
-        f64::from(rgba[sidx + 1]),
-        f64::from(rgba[sidx + 2]),
-        f64::from(rgba[sidx + 3]),
-    );
-    let max_d = opts.tolerance.clamp(0.0, 100.0) / 100.0 * 510.0;
+    let lut = srgb_to_linear_table();
+    let target = wand_color(&lut, target);
+    let max_d = opts.tolerance.clamp(0.0, 100.0) / 100.0;
     let max_d2 = max_d * max_d;
+    let sample = opts.sample;
     let matches = |idx: usize| -> bool {
-        let p = idx * 4;
-        let dr = f64::from(rgba[p]) - sr;
-        let dg = f64::from(rgba[p + 1]) - sg;
-        let db = f64::from(rgba[p + 2]) - sb;
-        let da = f64::from(rgba[p + 3]) - sa;
-        dr * dr + dg * dg + db * db + da * da <= max_d2
+        let px = if sample == WandSample::Point {
+            let p = idx * 4;
+            [rgba[p], rgba[p + 1], rgba[p + 2], rgba[p + 3]]
+        } else {
+            wand_sample_color(rgba, width, height, (idx % width, idx / width), sample)
+        };
+        wand_distance2(wand_color(&lut, px), target) <= max_d2
     };
 
     if !opts.contiguous {
@@ -969,11 +1082,11 @@ mod tests {
         }
 
         // Contiguous click on first red square selects only the 24 red pixels of square 1.
-        let mut mask = magic_wand_select(&rgba, 20, 20, (2, 2), &WandOptions { tolerance: 10.0, contiguous: true });
+        let mut mask = magic_wand_select(&rgba, 20, 20, (2, 2), &WandOptions { tolerance: 10.0, contiguous: true, ..WandOptions::default() });
         assert_eq!(mask.iter().filter(|&&b| b).count(), 24);
 
         // Shift+Click (Add) on second red square adds 25 more pixels -> 49.
-        let add = magic_wand_select(&rgba, 20, 20, (14, 14), &WandOptions { tolerance: 10.0, contiguous: true });
+        let add = magic_wand_select(&rgba, 20, 20, (14, 14), &WandOptions { tolerance: 10.0, contiguous: true, ..WandOptions::default() });
         combine_mask(&mut mask, &add, WandMode::Add);
         assert_eq!(mask.iter().filter(|&&b| b).count(), 49);
 
@@ -982,11 +1095,11 @@ mod tests {
         assert_eq!(mask.iter().filter(|&&b| b).count(), 24);
 
         // Non-contiguous click selects both red squares at once -> 49.
-        let global = magic_wand_select(&rgba, 20, 20, (2, 2), &WandOptions { tolerance: 10.0, contiguous: false });
+        let global = magic_wand_select(&rgba, 20, 20, (2, 2), &WandOptions { tolerance: 10.0, contiguous: false, ..WandOptions::default() });
         assert_eq!(global.iter().filter(|&&b| b).count(), 49);
 
         // Click background (0, 0) + invert selects everything except exterior white -> 50 (49 red + 1 interior white).
-        let bg = magic_wand_select(&rgba, 20, 20, (0, 0), &WandOptions { tolerance: 10.0, contiguous: true });
+        let bg = magic_wand_select(&rgba, 20, 20, (0, 0), &WandOptions { tolerance: 10.0, contiguous: true, ..WandOptions::default() });
         let subject = invert_mask(&bg);
         assert_eq!(subject.iter().filter(|&&b| b).count(), 50);
 
@@ -1011,6 +1124,96 @@ mod tests {
 
         // sample_average_rgb returns the exact red color of square 1.
         assert_eq!(sample_average_rgb(&rgba, 20, 20, &mask), Some([220, 30, 30]));
+    }
+
+    /// Left half `left`, right half `right`, `w` x 4.
+    fn two_tone(left: [u8; 4], right: [u8; 4], w: usize) -> Vec<u8> {
+        (0..w * 4).flat_map(|i| if i % w < w / 2 { left } else { right }).collect()
+    }
+
+    fn wand_count(rgba: &[u8], w: usize, seed: (usize, usize), opts: &WandOptions) -> usize {
+        magic_wand_select(rgba, w, 4, seed, opts).iter().filter(|&&b| b).count()
+    }
+
+    #[test]
+    fn default_wand_tolerance_is_ten_and_point_sampled() {
+        let d = WandOptions::default();
+        assert_eq!((d.tolerance, d.contiguous, d.sample), (10.0, true, WandSample::Point));
+    }
+
+    #[test]
+    fn wand_keeps_dark_blue_and_black_apart_at_default_tolerance() {
+        let opts = WandOptions::default();
+        for (navy, black) in [([12, 24, 92, 255], [8, 8, 10, 255]), ([20, 30, 70, 255], [10, 10, 12, 255]), ([0, 0, 40, 255], [0, 0, 0, 255])] {
+            let img = two_tone(navy, black, 8);
+            assert_eq!(wand_count(&img, 8, (1, 1), &opts), 16, "navy {navy:?} must not bleed into black {black:?}");
+            assert_eq!(wand_count(&img, 8, (6, 1), &opts), 16, "black {black:?} must not bleed into navy {navy:?}");
+        }
+    }
+
+    #[test]
+    fn wand_keeps_dark_outlines_apart_from_warm_fills() {
+        let opts = WandOptions::default();
+        let outline_orange = two_tone([45, 35, 30, 255], [225, 140, 40, 255], 8);
+        assert_eq!(wand_count(&outline_orange, 8, (1, 1), &opts), 16);
+        let outline_yellow = two_tone([60, 45, 35, 255], [245, 205, 80, 255], 8);
+        assert_eq!(wand_count(&outline_yellow, 8, (6, 1), &opts), 16);
+        let yellow_orange = two_tone([245, 205, 80, 255], [230, 150, 50, 255], 8);
+        assert_eq!(wand_count(&yellow_orange, 8, (1, 1), &opts), 16, "yellow stays apart from orange");
+    }
+
+    #[test]
+    fn wand_tolerance_scales_the_perceptual_distance() {
+        // Yellow vs a slightly shaded chalk yellow: close, so a looser tolerance joins them.
+        let img = two_tone([245, 205, 80, 255], [232, 192, 76, 255], 8);
+        let tight = WandOptions { tolerance: 2.0, ..WandOptions::default() };
+        let loose = WandOptions { tolerance: 8.0, ..WandOptions::default() };
+        assert_eq!(wand_count(&img, 8, (1, 1), &tight), 16);
+        assert_eq!(wand_count(&img, 8, (1, 1), &loose), 32);
+        let everything = WandOptions { tolerance: 100.0, ..WandOptions::default() };
+        let bw = two_tone([0, 0, 0, 255], [255, 255, 255, 255], 8);
+        assert_eq!(wand_count(&bw, 8, (1, 1), &everything), 32);
+        let nothing = WandOptions { tolerance: 0.0, ..WandOptions::default() };
+        assert_eq!(wand_count(&img, 8, (1, 1), &nothing), 16);
+    }
+
+    #[test]
+    fn wand_treats_alpha_as_part_of_the_difference() {
+        let img = two_tone([200, 40, 40, 255], [200, 40, 40, 0], 8);
+        assert_eq!(wand_count(&img, 8, (1, 1), &WandOptions::default()), 16);
+        let clear = two_tone([200, 40, 40, 0], [10, 90, 200, 0], 8);
+        assert_eq!(wand_count(&clear, 8, (1, 1), &WandOptions::default()), 32, "transparent pixels all match");
+    }
+
+    #[test]
+    fn three_by_three_average_smooths_paper_grain() {
+        // A uniform yellow page with +-4 checkerboard grain.
+        let (w, h) = (16usize, 4usize);
+        let img: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let d: i16 = if (i % w + i / w) % 2 == 0 { 4 } else { -4 };
+                let c = |v: i16| (v + d) as u8;
+                [c(245), c(205), c(80), 255]
+            })
+            .collect();
+        let point = WandOptions { tolerance: 1.0, ..WandOptions::default() };
+        let average = WandOptions { sample: WandSample::Average3x3, ..point };
+        let count = |o: &WandOptions| magic_wand_select(&img, w, h, (8, 2), o).iter().filter(|&&b| b).count();
+        assert!(count(&point) < 4, "grain fragments a point-sampled selection, got {}", count(&point));
+        assert_eq!(count(&average), w * h, "the 3x3 average selects the whole page");
+        assert_eq!(wand_sample_color(&img, w, h, (8, 2), WandSample::Point), [249, 209, 84, 255], "the seed sits on a +4 grain cell");
+        let avg = wand_sample_color(&img, w, h, (8, 2), WandSample::Average3x3);
+        assert!(avg[0].abs_diff(245) <= 1 && avg[1].abs_diff(205) <= 1 && avg[2].abs_diff(80) <= 1, "{avg:?}");
+    }
+
+    #[test]
+    fn explicit_target_colour_drives_the_selection() {
+        let img = two_tone([245, 205, 80, 255], [8, 8, 10, 255], 8);
+        let opts = WandOptions { contiguous: false, ..WandOptions::default() };
+        // Seeded on the black half but matching yellow: only yellow pixels are chosen.
+        let m = magic_wand_select_color(&img, 8, 4, (6, 1), [245, 205, 80, 255], &opts);
+        assert_eq!(m.iter().filter(|&&b| b).count(), 16);
+        assert!(m[0] && !m[7]);
     }
 
     #[test]

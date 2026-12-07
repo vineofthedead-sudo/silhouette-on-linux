@@ -1,7 +1,9 @@
 //! Application settings and standard locations.
 //!
-//! Config lives in `~/.config/silhouette-studio/settings.toml`, user data (library, device and
-//! material tables) in `~/.local/share/silhouette-studio/`, caches in `~/.cache/silhouette-studio/`.
+//! Config lives in `~/.config/shadowbox-studio/settings.toml`, user data (library, device and
+//! material tables) in `~/.local/share/shadowbox-studio/`, caches in `~/.cache/shadowbox-studio/`.
+//! Directories left by the project's earlier name (`silhouette-studio`) are moved over once by
+//! [`AppPaths::migrate_legacy`].
 
 use std::fs;
 use std::io;
@@ -10,7 +12,9 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-pub const APP_DIR_NAME: &str = "silhouette-studio";
+pub const APP_DIR_NAME: &str = "shadowbox-studio";
+/// Directory name used before the project was renamed Shadowbox Studio.
+pub const LEGACY_APP_DIR_NAME: &str = "silhouette-studio";
 const SETTINGS_FILE: &str = "settings.toml";
 const MAX_RECENT: usize = 12;
 
@@ -36,13 +40,42 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn from_system() -> Result<Self, ConfigError> {
-        // Empty qualifier/organisation gives plain XDG names: ~/.config/silhouette-studio etc.
-        let dirs = ProjectDirs::from("", "", APP_DIR_NAME).ok_or(ConfigError::NoHome)?;
+        Self::system_dirs(APP_DIR_NAME)
+    }
+
+    fn system_dirs(name: &str) -> Result<Self, ConfigError> {
+        // Empty qualifier/organisation gives plain XDG names: ~/.config/shadowbox-studio etc.
+        let dirs = ProjectDirs::from("", "", name).ok_or(ConfigError::NoHome)?;
         Ok(Self {
             config_dir: dirs.config_dir().to_path_buf(),
             data_dir: dirs.data_dir().to_path_buf(),
             cache_dir: dirs.cache_dir().to_path_buf(),
         })
+    }
+
+    /// Moves the config, data and cache directories of the earlier `silhouette-studio` name to
+    /// the current ones, but only where the new directory does not exist yet. Returns the
+    /// directories that were moved; a failed move is skipped and leaves the old one in place.
+    pub fn migrate_legacy() -> Vec<PathBuf> {
+        match (Self::system_dirs(LEGACY_APP_DIR_NAME), Self::from_system()) {
+            (Ok(old), Ok(new)) => old.migrate_into(&new),
+            _ => Vec::new(),
+        }
+    }
+
+    fn migrate_into(&self, new: &AppPaths) -> Vec<PathBuf> {
+        let pairs = [(&self.config_dir, &new.config_dir), (&self.data_dir, &new.data_dir), (&self.cache_dir, &new.cache_dir)];
+        let mut moved = Vec::new();
+        for (from, to) in pairs {
+            if from == to || !from.is_dir() || to.exists() {
+                continue;
+            }
+            let parent_ok = to.parent().is_none_or(|p| fs::create_dir_all(p).is_ok());
+            if parent_ok && fs::rename(from, to).is_ok() {
+                moved.push(to.clone());
+            }
+        }
+        moved
     }
 
     /// All directories under one root; used by tests and portable mode.
@@ -188,6 +221,25 @@ mod tests {
         assert_eq!(s.recent_files[0], PathBuf::from("/tmp/f5.studio3"));
         s.save(&paths).unwrap();
         assert_eq!(Settings::load(&paths).unwrap(), s);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_directories_move_once_and_never_overwrite() {
+        let root = temp_root("legacy");
+        let old = AppPaths::with_root(root.join("old"));
+        let new = AppPaths::with_root(root.join("new"));
+        old.ensure().unwrap();
+        fs::write(old.settings_file(), "units = \"inch\"\n").unwrap();
+        fs::create_dir_all(&new.data_dir).unwrap();
+        fs::write(new.data_dir.join("keep"), "mine").unwrap();
+
+        let moved = old.migrate_into(&new);
+        assert_eq!(moved, [new.config_dir.clone(), new.cache_dir.clone()]);
+        assert_eq!(Settings::load(&new).unwrap().units, Units::Inch);
+        assert_eq!(fs::read_to_string(new.data_dir.join("keep")).unwrap(), "mine", "existing data is left alone");
+        assert!(old.data_dir.is_dir(), "a directory that was not moved stays in place");
+        assert!(old.migrate_into(&new).is_empty(), "nothing left to move");
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,8 +1,9 @@
 # Project Status
 
-A snapshot of what has been verified and how. Last updated with the
-non-destructive Outer Base, compound-path tools, cross-tab clipboard, per-layer SVG
-export and the By Fill Color Send mode.
+A snapshot of what has been verified and how. Last updated with the perceptual
+(OKLab) Magic Wand, live tolerance re-evaluation, the eyedropper, and the rename
+of the project to **Shadowbox Studio** (binary `shadowbox-studio`; config moved
+from `silhouette-studio` to `shadowbox-studio` XDG directories on first launch).
 
 ## Summary
 
@@ -41,9 +42,9 @@ mode, and double-clicking again returns to Select.
 | Text | T | Working: creates text dialog at click position |
 | Knife | K | Working: straight-line slice (`Shift` snaps 45°) or `Ctrl`-drag freehand slice; splits closed and open unlocked paths into independent objects as one undo step (`ss_geom::tools::knife_split`) |
 | Eraser | X | Working: Round or Square brush (`Tool Options` radius/shape); subtracts swept brush via `i_overlay` preserving `EvenOdd` holes and trimming open paths as one undo step (`ss_geom::tools::erase`) |
-| Magic Wand | W | Working: click placed image to select matching colors (`Tolerance` 0–100, `Contiguous` toggle, `Shift+Click` add, `Alt+Click` subtract, `Invert Selection`), live highlight + marching-ants contour preview, `Crop Image`, `Reset Extracted Mask`, `Extract to Layer` / `Extract Outer Base Layer`, `Trace Selection`, `Trace Outer Edge`, and `Trace & Detach` |
+| Magic Wand | W | Working: click placed image to select perceptually matching colors (OKLab distance with chroma weighting and alpha; `Tolerance` 0–100, default 10, where 100 is the black-to-white distance; `Point Sample` / `3x3 Average` sampling for paper grain; `Eyedropper` with a live target-colour swatch; every click is remembered, so moving `Tolerance`, `Contiguous` or the sample mode re-evaluates the selection live; `Contiguous` toggle, `Shift+Click` add, `Alt+Click` subtract, `Invert Selection`), live highlight + marching-ants contour preview, `Crop Image`, `Reset Extracted Mask`, `Extract to Layer` / `Extract Outer Base Layer`, `Trace Selection`, `Trace Outer Edge`, and `Trace & Detach` |
 
-The right dock is a set of collapsible panels: Tool Options (contextual for Edit Points, Knife, Eraser, and the Magic Wand's `Tolerance` / `Contiguous` / `Invert` / `Clear Selection`), Page Setup (open), Send (open), Auto-Trace & Magic Wand (one shared panel for smoothing, extraction, knockout and tracing; it opens when `W` is picked), Properties (with Transform X/Y/W/H, aspect lock, Rotate, Flip H/V), Replicate (directional duplicate, mirror copy, row/col, grid array, Fill Page), and Layers.
+The right dock is a set of collapsible panels: Tool Options (contextual for Edit Points, Knife, Eraser, and the Magic Wand's `Tolerance` / `Eyedropper` / sample mode / `Contiguous` / `Invert` / `Clear Selection`), Page Setup (open), Send (open), Auto-Trace & Magic Wand (one shared panel for smoothing, extraction, knockout and tracing; it opens when `W` is picked), Properties (with Transform X/Y/W/H, aspect lock, Rotate, Flip H/V), Replicate (directional duplicate, mirror copy, row/col, grid array, Fill Page), and Layers.
 
 - **Auto-Trace & Iterative Layer Extraction**: traces any selected placed raster image into `kurbo::BezPath` cut contours (`ss_geom::trace::trace_rgba`), with interactive `Crop Image` (draggable amber handles), `Threshold`, `Image smoothing (Scale)` Gaussian pre-filter (`0.0–4.0 px`), `Corner smoothing`, speck-area filter, invert toggle, live canvas preview (`All lines` / `Outer edge`), `Extract to Layer` / `Extract Outer Base Layer` (creates a sampled-color layer and punches extracted pixels into the image's non-destructive `consumed_mask` with optional 1 px dilation in one undo step), `Reset Extracted Mask`, and `Trace` / `Trace Outer Edge` / `Trace & Detach`.
 
@@ -89,7 +90,9 @@ The right dock is a set of collapsible panels: Tool Options (contextual for Edit
   pass; `SharedBytes` (`Arc<[u8]>`) sharing reduced `user_fixtures_parse` peak RSS
   from ~6.6 GB to ~655 MB. `ss-device` was excluded during UI work so no live USB
   enumeration runs.
+- Magic Wand tests (`ss-geom`): dark blue vs black and dark outlines vs warm yellow/orange stay separate at the default tolerance of 10, chalk shading joins at a looser tolerance, alpha counts as a difference, `3x3 Average` selects a grainy page that `Point Sample` fragments, and an explicit target colour drives the selection. `ss-app`: tolerance changes re-evaluate every recorded click (Add/Replace) without losing the selection, the eyedropper fixes the colour for one click, and clicks are forgotten with the selection. `ss-config`: legacy `silhouette-studio` directories move once and never overwrite existing data.
 - `cargo clippy --workspace --all-targets -- -D warnings`: no warnings.
+- Smoke launch of `target/debug/shadowbox-studio` under `xvfb-run` with a seeded legacy `silhouette-studio` config dir ran 12 s until the timeout (exit 124) and moved the settings to `shadowbox-studio/`. The eyedropper, swatch and live slider were not clicked in a live window.
 - Headless GUI smoke launch under `xvfb-run` (isolated XDG dirs) ran 12 s until the timeout without a panic; the new Cut Mode row, compound menu items, Fill-holes checkbox, Select-tool switch and cross-tab paste were exercised by unit tests only, not clicked in a live window (see the QA checklist).
 - Real-file tests read the stock files from `SS_STOCK_DIR` and the extra
   fixtures from `SS_FIXTURES_DIR`; they skip themselves when the folders are

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Shadowbox Studio
+GenericName=Vinyl Cutter Design
+Comment=Layered vector design and cutter studio for paper piecing, vinyl and craft cutting
+Exec=shadowbox-studio %f
+Icon=shadowbox-studio
+Terminal=false
+Categories=Graphics;2DGraphics;VectorGraphics;
+MimeType=application/x-shadowbox-studio;image/svg+xml;
+Keywords=vinyl;cutter;plotter;silhouette;cameo;portrait;craft;
+StartupNotify=true
+StartupWMClass=shadowbox-studio

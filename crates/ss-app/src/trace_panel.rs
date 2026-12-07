@@ -10,8 +10,9 @@ use egui::Ui;
 use ss_doc::{Editor, ExtractOptions, ExtractTarget, ImageData, LayerId, Object, ObjectId, ObjectKind, Rgba};
 use ss_geom::flatten::flatten;
 use ss_geom::trace::{
-    TraceOptions, WandMode, WandOptions, apply_consumed_mask_to_rgba, combine_mask, crop_rgba_normalized, exterior_background_mask,
-    fill_interior_holes, invert_mask, magic_wand_select, mask_from_rgba, mask_to_masked_rgba, sample_average_rgb, trace_rgba, trace_soft_mask,
+    TraceOptions, WandMode, WandOptions, WandSample, apply_consumed_mask_to_rgba, combine_mask, crop_rgba_normalized, exterior_background_mask,
+    fill_interior_holes, invert_mask, magic_wand_select, magic_wand_select_color, mask_from_rgba, mask_to_masked_rgba, sample_average_rgb,
+    trace_rgba, trace_soft_mask, wand_sample_color,
 };
 use ss_geom::{BezPath, Point, ops};
 
@@ -40,6 +41,10 @@ fn image_state_sig(obj: &Object, img: &ImageData) -> u64 {
         m.iter().filter(|&&v| v >= 128).count().hash(&mut h);
     }
     h.finish()
+}
+
+fn hex_color(c: [u8; 4]) -> String {
+    if c[3] == 255 { format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]) } else { format!("#{:02X}{:02X}{:02X}{:02X}", c[0], c[1], c[2], c[3]) }
 }
 
 fn decode_image_data(img: &ImageData) -> Option<Raster> {
@@ -172,6 +177,16 @@ impl TargetChoice {
 /// How close (per channel) an existing layer's colour must be to count as the same paper.
 const MATCH_TOLERANCE: u8 = 24;
 
+/// One Magic Wand click, kept so the selection can be re-evaluated when the tolerance, contiguity or
+/// sampling changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WandSeed {
+    pos: (usize, usize),
+    mode: WandMode,
+    /// A colour fixed by the eyedropper; otherwise the colour is read from `pos` each time.
+    picked: Option<[u8; 4]>,
+}
+
 pub struct TracePanel {
     opts: TraceOptions,
     live_preview: bool,
@@ -184,6 +199,9 @@ pub struct TracePanel {
     wand_opts: WandOptions,
     wand_mask: Option<Vec<bool>>,
     wand_invert: bool,
+    wand_seeds: Vec<WandSeed>,
+    /// While set, the next Magic Wand click picks its colour with the eyedropper.
+    eyedropper_armed: bool,
     dilate_extract: bool,
     /// Fill pinholes and enclosed rings inside each extracted piece so it cuts as solid paper.
     fill_holes: bool,
@@ -211,6 +229,8 @@ impl Default for TracePanel {
             wand_opts: WandOptions::default(),
             wand_mask: None,
             wand_invert: false,
+            wand_seeds: Vec::new(),
+            eyedropper_armed: false,
             dilate_extract: true,
             fill_holes: true,
             select_requested: false,
@@ -230,7 +250,40 @@ impl TracePanel {
         self.raster = None;
         self.dirty = true;
         self.contours = 0;
+        self.clear_wand_selection();
+    }
+
+    /// Drops the Magic Wand selection together with the clicks that produced it.
+    fn clear_wand_selection(&mut self) {
         self.wand_mask = None;
+        self.wand_seeds.clear();
+    }
+
+    /// Re-runs every recorded Magic Wand click with the current options.
+    fn recompute_wand_mask(&mut self) {
+        let Some(r) = &self.raster else { return };
+        let (w, h) = (r.width as usize, r.height as usize);
+        let mut mask = vec![false; w * h];
+        for seed in &self.wand_seeds {
+            let mut delta = match seed.picked {
+                Some(color) => magic_wand_select_color(&r.rgba, w, h, seed.pos, color, &self.wand_opts),
+                None => magic_wand_select(&r.rgba, w, h, seed.pos, &self.wand_opts),
+            };
+            for (d, &c) in delta.iter_mut().zip(&r.consumed) {
+                if c {
+                    *d = false;
+                }
+            }
+            combine_mask(&mut mask, &delta, seed.mode);
+        }
+        self.wand_mask = Some(mask);
+    }
+
+    /// The colour the most recent click compares against, for the swatch readout.
+    fn wand_reference_color(&self) -> Option<[u8; 4]> {
+        let seed = self.wand_seeds.last()?;
+        let r = self.raster.as_ref()?;
+        Some(seed.picked.unwrap_or_else(|| wand_sample_color(&r.rgba, r.width as usize, r.height as usize, seed.pos, self.wand_opts.sample)))
     }
 
     pub fn has_wand_selection(&self) -> bool {
@@ -257,7 +310,7 @@ impl TracePanel {
                 Some(ObjectKind::Image(img)) => decode_image_data(img),
                 _ => None,
             };
-            self.wand_mask = None;
+            self.clear_wand_selection();
             self.dirty = true;
         }
         self.raster.is_some()
@@ -379,12 +432,8 @@ impl TracePanel {
             return;
         }
 
-        let mut delta = magic_wand_select(&r.rgba, r.width as usize, r.height as usize, (sx, sy), &self.wand_opts);
-        for (d, &c) in delta.iter_mut().zip(&r.consumed) {
-            if c {
-                *d = false;
-            }
-        }
+        let picked = std::mem::take(&mut self.eyedropper_armed)
+            .then(|| wand_sample_color(&r.rgba, r.width as usize, r.height as usize, (sx, sy), self.wand_opts.sample));
         let mode = if add {
             WandMode::Add
         } else if subtract {
@@ -392,13 +441,19 @@ impl TracePanel {
         } else {
             WandMode::Replace
         };
-        match (&mut self.wand_mask, mode) {
-            (Some(base), WandMode::Add | WandMode::Subtract) if base.len() == delta.len() => combine_mask(base, &delta, mode),
-            _ => self.wand_mask = Some(delta),
+        // Add/Subtract with nothing selected yet starts a new selection instead.
+        let mode = if self.wand_seeds.is_empty() { WandMode::Replace } else { mode };
+        if mode == WandMode::Replace {
+            self.wand_seeds.clear();
         }
+        self.wand_seeds.push(WandSeed { pos: (sx, sy), mode, picked });
+        self.recompute_wand_mask();
         self.update_wand_preview(ctx, editor, canvas);
         let count = self.active_wand_mask().map_or(0, |m| m.iter().filter(|&&b| b).count());
-        *status = format!("Magic Wand: {count} px selected ({} contour(s))", self.contours);
+        *status = match self.wand_reference_color() {
+            Some(c) => format!("Magic Wand: {count} px selected of {} ({} contour(s))", hex_color(c), self.contours),
+            None => format!("Magic Wand: {count} px selected ({} contour(s))", self.contours),
+        };
     }
 
     fn update_wand_preview(&mut self, ctx: &egui::Context, editor: &Editor, canvas: &mut Canvas) {
@@ -460,7 +515,7 @@ impl TracePanel {
                 *status = format!("Trace & Detach: detached subject with {} outer contour(s)", paths.len());
                 canvas.trace_preview.clear();
                 canvas.clear_wand_overlay();
-                self.wand_mask = None;
+                self.clear_wand_selection();
                 self.source = None;
                 self.raster = None;
             }
@@ -477,7 +532,7 @@ impl TracePanel {
                 *status = format!("{name}: placed {} contour(s) on the active layer", paths.len());
                 canvas.trace_preview.clear();
                 canvas.clear_wand_overlay();
-                self.wand_mask = None;
+                self.clear_wand_selection();
                 self.source = None;
             }
             Err(e) => *status = format!("{name}: {e}"),
@@ -544,7 +599,7 @@ impl TracePanel {
                 *status = format!("Extracted {} contour(s) to {dest}", paths.len());
                 canvas.trace_preview.clear();
                 canvas.clear_wand_overlay();
-                self.wand_mask = None;
+                self.clear_wand_selection();
                 self.raster_sig = 0; // force reload with updated consumed_mask
                 self.dirty = true;
                 self.select_requested = true;
@@ -600,11 +655,37 @@ impl TracePanel {
     /// (smoothing, extraction, knockout, tracing) lives once in the Auto-Trace & Magic Wand panel.
     pub fn wand_ui(&mut self, ui: &mut Ui, editor: &Editor, canvas: &mut Canvas) {
         let mut changed = false;
-        changed |= ui.add(egui::Slider::new(&mut self.wand_opts.tolerance, 0.0..=100.0).text("Tolerance")).changed();
-        changed |= ui.checkbox(&mut self.wand_opts.contiguous, "Contiguous (flood fill)").changed();
+        let mut reselect = false;
+        ui.horizontal(|ui| {
+            reselect |= ui.add(egui::Slider::new(&mut self.wand_opts.tolerance, 0.0..=100.0).text("Tolerance")).changed();
+            let tip = "Eyedropper: click a colour on the image to select everything close to it";
+            if ui.selectable_label(self.eyedropper_armed, "Eyedropper").on_hover_text(tip).clicked() {
+                self.eyedropper_armed = !self.eyedropper_armed;
+            }
+        });
+        if self.eyedropper_armed {
+            ui.weak("Click the image to pick the target colour.");
+        }
+        if let Some(c) = self.wand_reference_color() {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 3.0, egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]));
+                ui.label(format!("Target {}", hex_color(c)));
+            });
+        }
+        egui::ComboBox::from_id_salt("wand-sample").selected_text(self.wand_opts.sample.label()).show_ui(ui, |ui| {
+            for s in WandSample::ALL {
+                reselect |= ui.selectable_value(&mut self.wand_opts.sample, s, s.label()).changed();
+            }
+        });
+        reselect |= ui.checkbox(&mut self.wand_opts.contiguous, "Contiguous (flood fill)").changed();
         changed |= ui.checkbox(&mut self.wand_invert, "Invert Selection").changed();
+        if reselect && !self.wand_seeds.is_empty() {
+            self.recompute_wand_mask();
+        }
+        changed |= reselect;
         if ui.button("Clear Selection").clicked() {
-            self.wand_mask = None;
+            self.clear_wand_selection();
             canvas.clear_wand_overlay();
             canvas.trace_preview.clear();
             self.contours = 0;
@@ -803,6 +884,99 @@ mod tests {
         let id = ed.add(Object::image("Catalog", layer, img));
         ed.select_only(id);
         (ed, id)
+    }
+
+    /// 24×24 px: left half golden yellow, right half a slightly shaded chalk yellow.
+    fn shaded_halves() -> (Editor, ObjectId) {
+        let rgba: Vec<u8> = (0..24 * 24).flat_map(|i| if i % 24 < 12 { [245, 205, 80, 255] } else { [232, 192, 76, 255] }).collect();
+        let png = encode_png(rgba, 24, 24).unwrap();
+        let img = ImageData::from_png(png, ss_geom::Rect::new(0.0, 0.0, 24.0, 24.0)).unwrap();
+        let mut ed = Editor::new(Document::default());
+        let layer = ed.doc.default_layer();
+        let id = ed.add(Object::image("Shaded", layer, img));
+        ed.select_only(id);
+        (ed, id)
+    }
+
+    fn wand_count(panel: &TracePanel) -> usize {
+        panel.active_wand_mask().map_or(0, |m| m.iter().filter(|&&b| b).count())
+    }
+
+    #[test]
+    fn changing_tolerance_re_evaluates_every_click_without_losing_the_selection() {
+        let (mut ed, _) = shaded_halves();
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::default();
+        let mut panel = TracePanel::default();
+        panel.wand_opts.tolerance = 2.0;
+        let mut status = String::new();
+        panel.handle_wand_click(&ctx, Point::new(2.0, 2.0), false, false, &mut ed, &mut canvas, &mut status);
+        assert_eq!(wand_count(&panel), 12 * 24, "{status}");
+
+        // Shift+click on the other half: both halves are now selected through two recorded clicks.
+        panel.handle_wand_click(&ctx, Point::new(20.0, 2.0), true, false, &mut ed, &mut canvas, &mut status);
+        assert_eq!(wand_count(&panel), 24 * 24);
+        assert_eq!(panel.wand_seeds.len(), 2);
+
+        // A plain click starts over, then loosening the tolerance grows the same selection live.
+        panel.handle_wand_click(&ctx, Point::new(2.0, 2.0), false, false, &mut ed, &mut canvas, &mut status);
+        assert_eq!(panel.wand_seeds.len(), 1);
+        assert_eq!(wand_count(&panel), 12 * 24);
+        panel.wand_opts.tolerance = 8.0;
+        panel.recompute_wand_mask();
+        assert_eq!(wand_count(&panel), 24 * 24, "chalk shade joins at the looser tolerance");
+        panel.wand_opts.tolerance = 2.0;
+        panel.recompute_wand_mask();
+        assert_eq!(wand_count(&panel), 12 * 24, "and leaves again when tightened");
+
+        panel.clear_wand_selection();
+        assert!(!panel.has_wand_selection() && panel.wand_seeds.is_empty());
+    }
+
+    #[test]
+    fn eyedropper_fixes_the_target_colour_for_the_next_click_only() {
+        let (mut ed, _) = catalog();
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::default();
+        let mut panel = TracePanel::default();
+        let mut status = String::new();
+
+        panel.handle_wand_click(&ctx, Point::new(5.0, 5.0), false, false, &mut ed, &mut canvas, &mut status);
+        assert_eq!(panel.wand_seeds[0].picked, None);
+        assert_eq!(panel.wand_reference_color(), Some(RED), "the swatch shows the clicked colour");
+
+        panel.eyedropper_armed = true;
+        panel.handle_wand_click(&ctx, Point::new(15.0, 15.0), false, false, &mut ed, &mut canvas, &mut status);
+        assert!(!panel.eyedropper_armed, "the eyedropper is one-shot");
+        assert_eq!(panel.wand_seeds[0].picked, Some(BLUE));
+        assert_eq!(panel.wand_reference_color(), Some(BLUE));
+        assert_eq!(wand_count(&panel), 36);
+        assert!(status.contains("#143CC8"), "{status}");
+
+        // The picked colour is fixed: the global selection follows it, not the seed pixel.
+        panel.wand_opts.contiguous = false;
+        panel.recompute_wand_mask();
+        assert_eq!(wand_count(&panel), 36);
+        panel.wand_opts.tolerance = 100.0;
+        panel.recompute_wand_mask();
+        assert_eq!(wand_count(&panel), 24 * 24);
+    }
+
+    #[test]
+    fn wand_clicks_are_forgotten_with_the_selection() {
+        let (mut ed, _) = catalog();
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::default();
+        let mut panel = TracePanel::default();
+        let mut status = String::new();
+        panel.handle_wand_click(&ctx, Point::new(5.0, 5.0), false, false, &mut ed, &mut canvas, &mut status);
+        assert_eq!(panel.wand_seeds.len(), 1);
+        panel.reset();
+        assert!(panel.wand_seeds.is_empty() && !panel.has_wand_selection());
+        // Alt+click with nothing selected behaves like a fresh click rather than a no-op.
+        panel.handle_wand_click(&ctx, Point::new(5.0, 5.0), false, true, &mut ed, &mut canvas, &mut status);
+        assert!(panel.has_wand_selection());
+        assert_eq!(panel.wand_seeds[0].mode, WandMode::Replace);
     }
 
     fn alpha_at(ed: &Editor, id: ObjectId, x: usize, y: usize) -> u8 {

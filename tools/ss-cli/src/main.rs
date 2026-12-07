@@ -10,7 +10,7 @@ use ss_doc::{CutAction, Document, ObjectKind, TextData};
 use ss_gpgl::{EndAction, JobSettings, OffMedia, Perforation, Registration, Tool, ToolSettings};
 
 #[derive(Parser)]
-#[command(name = "ss-cli", version, about = "Silhouette Studio for Linux command-line tools")]
+#[command(name = "ss-cli", version, about = "Shadowbox Studio command-line tools")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

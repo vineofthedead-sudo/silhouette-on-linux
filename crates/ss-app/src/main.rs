@@ -1,4 +1,4 @@
-//! Silhouette Studio for Linux: desktop application.
+//! Shadowbox Studio: desktop application.
 
 mod app;
 mod canvas;
@@ -21,12 +21,12 @@ fn main() -> eframe::Result {
     let file = std::env::args_os().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Silhouette Studio")
-            .with_app_id("silhouette-studio")
+            .with_title("Shadowbox Studio")
+            .with_app_id("shadowbox-studio")
             .with_decorations(true)
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([720.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native("Silhouette Studio", options, Box::new(move |cc| Ok(Box::new(app::StudioApp::new(cc, file)))))
+    eframe::run_native("Shadowbox Studio", options, Box::new(move |cc| Ok(Box::new(app::StudioApp::new(cc, file)))))
 }

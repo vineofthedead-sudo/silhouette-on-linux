@@ -1,13 +1,15 @@
 # Maintainer: local build
-pkgname=silhouette-studio-rs
+pkgname=shadowbox-studio
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Native Linux design and cutting application for Silhouette craft cutters"
+pkgdesc="Native Linux layered vector and cutter studio for paper piecing, vinyl and craft cutting"
 arch=('x86_64')
-url="https://example.invalid/silhouette-studio-rs"
+url="https://example.invalid/shadowbox-studio"
 license=('GPL-3.0-or-later')
 depends=('libusb' 'wayland' 'libxcb' 'libxkbcommon' 'xdg-desktop-portal')
 makedepends=('cargo')
+replaces=('silhouette-studio-rs')
+conflicts=('silhouette-studio-rs')
 options=('!lto')
 source=()
 sha256sums=()
@@ -35,10 +37,10 @@ check() {
 }
 
 package() {
-    install -Dm755 "$srcdir/target/release/silhouette-studio" "$pkgdir/usr/bin/silhouette-studio"
+    install -Dm755 "$srcdir/target/release/shadowbox-studio" "$pkgdir/usr/bin/shadowbox-studio"
     install -Dm755 "$srcdir/target/release/ss-cli" "$pkgdir/usr/bin/ss-cli"
-    install -Dm644 "$_srcroot/packaging/silhouette-studio.desktop" "$pkgdir/usr/share/applications/silhouette-studio.desktop"
-    install -Dm644 "$_srcroot/packaging/silhouette-studio.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/silhouette-studio.svg"
+    install -Dm644 "$_srcroot/packaging/shadowbox-studio.desktop" "$pkgdir/usr/share/applications/shadowbox-studio.desktop"
+    install -Dm644 "$_srcroot/packaging/shadowbox-studio.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/shadowbox-studio.svg"
     install -Dm644 "$_srcroot/packaging/70-silhouette-cutters.rules" "$pkgdir/usr/lib/udev/rules.d/70-silhouette-cutters.rules"
-    install -Dm644 "$_srcroot/packaging/silhouette-studio.xml" "$pkgdir/usr/share/mime/packages/silhouette-studio.xml"
+    install -Dm644 "$_srcroot/packaging/shadowbox-studio.xml" "$pkgdir/usr/share/mime/packages/shadowbox-studio.xml"
 }

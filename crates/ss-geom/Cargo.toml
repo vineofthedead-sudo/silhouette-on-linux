@@ -1,6 +1,6 @@
 [package]
 name = "ss-geom"
-description = "Vector geometry engine for the Silhouette Studio Linux port"
+description = "Vector geometry engine for Shadowbox Studio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "ss-cli"
-description = "Command-line tools for the Silhouette Studio Linux port"
+description = "Command-line tools for Shadowbox Studio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

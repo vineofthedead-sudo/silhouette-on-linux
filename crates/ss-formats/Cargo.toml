@@ -1,6 +1,6 @@
 [package]
 name = "ss-formats"
-description = "File format readers and writers for the Silhouette Studio Linux port"
+description = "File format readers and writers for Shadowbox Studio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

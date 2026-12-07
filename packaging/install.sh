@@ -1,9 +1,9 @@
 #!/bin/sh
-# Builds and installs Silhouette Studio for Linux on any distribution.
+# Builds and installs Shadowbox Studio on any distribution.
 #
 #   sh packaging/install.sh            # system-wide into /usr/local (asks for sudo)
 #   sh packaging/install.sh --user     # just for you, into ~/.local (no sudo, no udev rule)
-#   sh packaging/install.sh --prefix /opt/silhouette-studio
+#   sh packaging/install.sh --prefix /opt/shadowbox-studio
 #   sh packaging/install.sh --uninstall [--user | --prefix DIR]
 #
 # Options: --no-build (install an existing target/release build), --no-udev.
@@ -38,7 +38,10 @@ if [ ! -w "$probe" ] && [ "$(id -u)" -ne 0 ]; then SUDO=sudo; fi
 BIN="$PREFIX/bin"
 SHARE="$PREFIX/share"
 UDEV_RULE=/etc/udev/rules.d/70-silhouette-cutters.rules
-FILES="$BIN/silhouette-studio $BIN/ss-cli $SHARE/applications/silhouette-studio.desktop \
+FILES="$BIN/shadowbox-studio $BIN/ss-cli $SHARE/applications/shadowbox-studio.desktop \
+$SHARE/icons/hicolor/scalable/apps/shadowbox-studio.svg $SHARE/mime/packages/shadowbox-studio.xml"
+# Files installed under the project's earlier name; removed on install and uninstall.
+LEGACY_FILES="$BIN/silhouette-studio $SHARE/applications/silhouette-studio.desktop \
 $SHARE/icons/hicolor/scalable/apps/silhouette-studio.svg $SHARE/mime/packages/silhouette-studio.xml"
 
 refresh_caches() {
@@ -49,12 +52,12 @@ refresh_caches() {
 
 if [ "$UNINSTALL" -eq 1 ]; then
     # shellcheck disable=SC2086
-    $SUDO rm -f $FILES
+    $SUDO rm -f $FILES $LEGACY_FILES
     if [ "$UDEV" -eq 1 ] && [ -e "$UDEV_RULE" ]; then
         [ "$(id -u)" -eq 0 ] && rm -f "$UDEV_RULE" || sudo rm -f "$UDEV_RULE"
     fi
     refresh_caches
-    echo "Removed Silhouette Studio from $PREFIX"
+    echo "Removed Shadowbox Studio from $PREFIX"
     exit 0
 fi
 
@@ -65,13 +68,15 @@ if [ "$BUILD" -eq 1 ]; then
     fi
     (cd "$ROOT" && cargo build --release --locked -p ss-app -p ss-cli)
 fi
-[ -x "$ROOT/target/release/silhouette-studio" ] || { echo "no build found in $ROOT/target/release" >&2; exit 1; }
+[ -x "$ROOT/target/release/shadowbox-studio" ] || { echo "no build found in $ROOT/target/release" >&2; exit 1; }
 
-$SUDO install -Dm755 "$ROOT/target/release/silhouette-studio" "$BIN/silhouette-studio"
+# shellcheck disable=SC2086
+$SUDO rm -f $LEGACY_FILES
+$SUDO install -Dm755 "$ROOT/target/release/shadowbox-studio" "$BIN/shadowbox-studio"
 $SUDO install -Dm755 "$ROOT/target/release/ss-cli" "$BIN/ss-cli"
-$SUDO install -Dm644 "$ROOT/packaging/silhouette-studio.desktop" "$SHARE/applications/silhouette-studio.desktop"
-$SUDO install -Dm644 "$ROOT/packaging/silhouette-studio.svg" "$SHARE/icons/hicolor/scalable/apps/silhouette-studio.svg"
-$SUDO install -Dm644 "$ROOT/packaging/silhouette-studio.xml" "$SHARE/mime/packages/silhouette-studio.xml"
+$SUDO install -Dm644 "$ROOT/packaging/shadowbox-studio.desktop" "$SHARE/applications/shadowbox-studio.desktop"
+$SUDO install -Dm644 "$ROOT/packaging/shadowbox-studio.svg" "$SHARE/icons/hicolor/scalable/apps/shadowbox-studio.svg"
+$SUDO install -Dm644 "$ROOT/packaging/shadowbox-studio.xml" "$SHARE/mime/packages/shadowbox-studio.xml"
 refresh_caches
 
 if [ "$UDEV" -eq 1 ]; then
@@ -86,5 +91,5 @@ elif [ "$USER_INSTALL" -eq 1 ]; then
     echo "  sudo install -Dm644 $ROOT/packaging/70-silhouette-cutters.rules $UDEV_RULE && sudo udevadm control --reload-rules"
 fi
 
-echo "Installed Silhouette Studio to $PREFIX"
-case ":$PATH:" in *":$BIN:"*) ;; *) echo "Add $BIN to your PATH to run silhouette-studio from a terminal." ;; esac
+echo "Installed Shadowbox Studio to $PREFIX"
+case ":$PATH:" in *":$BIN:"*) ;; *) echo "Add $BIN to your PATH to run shadowbox-studio from a terminal." ;; esac

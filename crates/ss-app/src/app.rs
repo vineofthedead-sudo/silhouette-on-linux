@@ -164,6 +164,7 @@ fn shortcuts() -> Vec<(KeyboardShortcut, Action)> {
 
 impl StudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>) -> Self {
+        AppPaths::migrate_legacy();
         let paths = AppPaths::from_system().ok();
         let mut status = String::from("Ready");
         let settings = match paths.as_ref().map(Settings::load) {
@@ -247,7 +248,7 @@ impl StudioApp {
         let mut d = rfd::FileDialog::new()
             .set_title(title)
             .add_filter("All supported", OPEN_EXTENSIONS)
-            .add_filter("Silhouette Studio", &["studio3", "studio"])
+            .add_filter("Silhouette Studio files", &["studio3", "studio"])
             .add_filter("SVG", &["svg", "svgz"])
             .add_filter("DXF", &["dxf"])
             .add_filter("Craft project", &["craft"])
@@ -932,9 +933,9 @@ impl StudioApp {
         self.text_dialog(ctx);
         if self.about {
             let r = egui::Modal::new(egui::Id::unique("about")).show(ctx, |ui| {
-                ui.heading("Silhouette Studio for Linux");
+                ui.heading("Shadowbox Studio");
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                ui.label("An independent, native Linux reimplementation. Not affiliated with Silhouette America.");
+                ui.label("An independent, native Linux layered vector and cutter studio. Not affiliated with Silhouette America or Graphtec.");
                 ui.label("Licensed under the GNU GPL, version 3 or later.");
                 ui.button("Close").clicked()
             });
@@ -1008,7 +1009,7 @@ impl StudioApp {
 
     fn update_title(&mut self, ctx: &egui::Context) {
         let tab = self.ws.tab();
-        let title = format!("{}{} — Silhouette Studio", tab.name(), if tab.is_dirty() { " *" } else { "" });
+        let title = format!("{}{} — Shadowbox Studio", tab.name(), if tab.is_dirty() { " *" } else { "" });
         if title != self.last_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.last_title = title;

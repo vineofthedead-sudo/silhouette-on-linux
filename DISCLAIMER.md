@@ -1,11 +1,13 @@
 # Disclaimer
 
-Please read this before using Silhouette Studio for Linux, especially with a
-cutting machine.
+Please read this before using Shadowbox Studio, especially with a cutting
+machine.
 
 ## 1. No affiliation; trademarks
 
-This is an independent, community project. It is **not affiliated with,
+Shadowbox Studio is an independent, community project and clean-room layered
+vector and cutter studio. It reads and writes open formats (`.svg`, `.craft`) and
+reads files made by other cutting software for interoperability. It is **not affiliated with,
 endorsed by, sponsored by, or supported by Silhouette America, Inc., Graphtec
 Corporation, or any of their affiliates.**
 
@@ -13,8 +15,9 @@ Corporation, or any of their affiliates.**
 "Curio", "PixScan", and related names and logos are trademarks or registered
 trademarks of their respective owners. "Graphtec" and "Craft ROBO" are
 trademarks of Graphtec Corporation. These names are used here only to describe
-compatibility with the owners' products. Use of a name does not imply any
-endorsement.
+compatibility with the owners' products (for example, "opens `.studio3` files" or
+"drives Silhouette cutters"). Use of a name does not imply any endorsement, and
+none of them is the name of this project.
 
 ## 2. Clean-room interoperability
 

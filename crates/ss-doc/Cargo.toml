@@ -1,6 +1,6 @@
 [package]
 name = "ss-doc"
-description = "Document model for the Silhouette Studio Linux port"
+description = "Document model for Shadowbox Studio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

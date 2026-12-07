@@ -783,6 +783,7 @@ impl Document {
     }
 }
 
+/// Kept from the project's earlier name so `.ssrs` files written before the rename still open.
 pub const NATIVE_FORMAT: &str = "silhouette-studio-rs";
 pub const NATIVE_VERSION: u32 = 1;
 pub const NATIVE_EXTENSION: &str = "ssrs";

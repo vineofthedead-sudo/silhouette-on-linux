@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
-  <mime-type type="application/x-silhouette-studio">
-    <comment>Silhouette Studio design</comment>
+  <mime-type type="application/x-shadowbox-studio">
+    <comment>Shadowbox Studio design</comment>
     <glob pattern="*.studio3"/>
     <glob pattern="*.studio"/>
     <glob pattern="*.ssrs"/>

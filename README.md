@@ -1,14 +1,15 @@
-# Silhouette Studio for Linux
+# Shadowbox Studio
 
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
 ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey?logo=linux)
 
-An independent, native Linux reimplementation of **Silhouette Studio**, the design
-and cutting software for Silhouette craft cutters (Cameo, Portrait, and other
-Graphtec-based models), written in Rust.
+**Shadowbox Studio** is an independent, native Linux layered vector and cutter
+studio, written in Rust. It is built for paper piecing, shadow boxes, vinyl and
+other craft cutting, and works with Graphtec-based cutters (Silhouette Cameo,
+Portrait, and similar models).
 
-It opens your existing `.studio3`/`.studio` designs, lets you edit them on a
+It opens `.studio3`/`.studio`, `.svg` and `.craft` designs, lets you edit them on a
 fast native canvas, and drives the cutter directly over USB using the GPGL
 protocol — no Windows, no Wine, no virtual machine.
 
@@ -33,7 +34,7 @@ protocol — no Windows, no Wine, no virtual machine.
 | Text tool | ✅ Implemented | Any installed font, bold/italic (synthetic slant when no italic face), size, letter and line spacing, re-editable, convert to paths. Simple left-aligned layout: no ligatures or right-to-left shaping |
 | Raster images & Auto-Trace | ✅ Implemented | PNG/JPEG placement and rendering, images embedded in `.studio3` and `.craft` files, page background image, and Auto-Trace (`Trace` & `Trace Outer Edge` with threshold, smoothing, and live preview) |
 | Knife & Eraser tools | ✅ Implemented | Straight (`Shift`-snap) / freehand (`Ctrl`-drag) Knife slicing; Round / Square brush Eraser subtraction preserving `EvenOdd` holes |
-| Auto-Trace, Magic Wand (`W`) & Extract to Layer | ✅ Implemented | Interactive `Crop Image`, Gaussian pre-smoothed (`Scale`) sub-pixel Marching Squares + Bézier fitting, Magic Wand (`Shift` add, `Alt` subtract, `Contiguous`, `Invert`), non-destructive `Extract to Layer` / `Extract Outer Base Layer` (`consumed_mask` punch-out + `Reset Extracted Mask`), and `Trace & Detach` |
+| Auto-Trace, Magic Wand (`W`) & Extract to Layer | ✅ Implemented | Interactive `Crop Image`, Gaussian pre-smoothed (`Scale`) sub-pixel Marching Squares + Bézier fitting, perceptual (OKLab) Magic Wand (`Tolerance` re-evaluates live, `Eyedropper`, `Point Sample`/`3x3 Average`, `Shift` add, `Alt` subtract, `Contiguous`, `Invert`), non-destructive `Extract to Layer` / `Extract Outer Base Layer` (`consumed_mask` punch-out + `Reset Extracted Mask`), and `Trace & Detach` |
 | Paper-piecing workflow | ✅ Implemented | `Extract to Layer` fills each piece with its sampled colour plus a thin darker cut outline, so stacked layers read like coloured cardstock; target `New Layer`, `Append to Active Layer` (or `Shift`+Extract), or `Append to Matching-Color Layer`; the source image is pinned to the back; `Knockout White Background` (optional auto) hides the outer white; Magic Wand and Auto-Trace share one panel |
 | Non-destructive Outer Base & solid pieces | ✅ Implemented | `Extract Outer Base Layer` leaves the source image whole; `Fill interior holes` (default on) makes each extracted piece solid; the new shape is selected and the Select tool activates |
 | Compound paths | ✅ Implemented | `Ctrl+E` Make / `Ctrl+Shift+E` Release Compound Path from the Object menu, right-click menu and Properties; deleting a point of a triangular hole removes the hole |
@@ -83,7 +84,7 @@ Reverse-engineering notes and the design proposal live in
 
 ## Installation
 
-Silhouette Studio for Linux is built from source. It needs **Rust 1.88 or newer**
+Shadowbox Studio is built from source. It needs **Rust 1.88 or newer**
 and a few system libraries. Pick your distribution below, install the build
 dependencies, then run the installer.
 
@@ -122,7 +123,7 @@ cd silhouette-on-linux
 sh packaging/install.sh
 ```
 
-This builds the app, installs `silhouette-studio` and `ss-cli` to `/usr/local/bin`,
+This builds the app, installs `shadowbox-studio` and `ss-cli` to `/usr/local/bin`,
 adds the menu entry, icon and file associations, and installs the USB rule that
 lets you use a cutter without root. It asks for your password with `sudo`.
 Unplug and replug the cutter once afterwards.
@@ -154,7 +155,7 @@ the checkout path contains spaces.
 
 ```sh
 cargo build --release
-./target/release/silhouette-studio          # the GUI
+./target/release/shadowbox-studio          # the GUI
 ./target/release/ss-cli --help              # the CLI
 ```
 

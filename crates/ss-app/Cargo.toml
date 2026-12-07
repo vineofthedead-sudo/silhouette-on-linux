@@ -1,13 +1,13 @@
 [package]
 name = "ss-app"
-description = "Silhouette Studio Linux port desktop app"
+description = "Shadowbox Studio desktop app: layered vector design and cutter studio"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "silhouette-studio"
+name = "shadowbox-studio"
 path = "src/main.rs"
 
 [dependencies]
