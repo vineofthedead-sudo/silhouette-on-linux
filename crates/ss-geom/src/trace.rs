@@ -306,12 +306,13 @@ fn interp_edge(a: Point, b: Point, va: f64, vb: f64) -> Point {
 
 /// Extracts closed sub-pixel contours via Marching Squares with inside on the right of each edge.
 fn marching_squares_loops(field: &[f64], w: usize, h: usize) -> Vec<Vec<Point>> {
+    // The ring of samples around the image mirrors its nearest pixel with the sign forced
+    // negative, so a shape touching the border is closed exactly on the border instead of half a
+    // pixel outside it (where the fitted curve would overshoot the image).
     let sample = |x: isize, y: isize| -> f64 {
-        if x < 0 || y < 0 || (x as usize) >= w || (y as usize) >= h {
-            -1.0
-        } else {
-            field[y as usize * w + x as usize]
-        }
+        let inside = x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h;
+        let v = field[y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize];
+        if inside { v } else { -v.abs().max(1e-6) }
     };
 
     let mut segs: Vec<(EdgeKey, EdgeKey, Point)> = Vec::new();
@@ -467,6 +468,11 @@ pub fn gaussian_blur_field(field: &[f64], width: usize, height: usize, sigma: f6
     out
 }
 
+/// Fits a Bézier path to each traced loop.
+fn contour_paths(loops: &[Vec<Point>], smoothing: f64) -> Vec<BezPath> {
+    loops.iter().map(|l| to_path(l, smoothing, true)).collect()
+}
+
 /// Traces an RGBA image directly using optional Gaussian pre-smoothing and sub-pixel Marching Squares.
 pub fn trace_rgba(rgba: &[u8], width: usize, height: usize, opts: &TraceOptions) -> Vec<BezPath> {
     if width == 0 || height == 0 || rgba.len() < width * height * 4 {
@@ -479,7 +485,7 @@ pub fn trace_rgba(rgba: &[u8], width: usize, height: usize, opts: &TraceOptions)
     if opts.outer_only {
         filter_outer_only(&mut loops);
     }
-    loops.iter().map(|l| to_path(l, opts.smoothing, true)).collect()
+    contour_paths(&loops, opts.smoothing)
 }
 
 /// Traces a boolean selection mask (e.g. from Magic Wand) using optional Gaussian pre-smoothing
@@ -495,7 +501,7 @@ pub fn trace_soft_mask(mask: &[bool], width: usize, height: usize, opts: &TraceO
     if opts.outer_only {
         filter_outer_only(&mut loops);
     }
-    loops.iter().map(|l| to_path(l, opts.smoothing, true)).collect()
+    contour_paths(&loops, opts.smoothing)
 }
 
 /// Reads the colour the Magic Wand compares against at `pos` (RGBA, straight alpha). Returns
@@ -542,7 +548,7 @@ struct WandColor {
     alpha: f64,
 }
 
-fn srgb_to_linear_table() -> [f64; 256] {
+pub(crate) fn srgb_to_linear_table() -> [f64; 256] {
     std::array::from_fn(|i| {
         let c = i as f64 / 255.0;
         if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
@@ -666,9 +672,15 @@ pub fn invert_mask(mask: &[bool]) -> Vec<bool> {
     mask.iter().map(|&b| !b).collect()
 }
 
+/// Hole size (pixels) below which Extract to Layer treats an enclosed gap as paper grain.
+pub const DEFAULT_MAX_HOLE_PIXELS: usize = 250;
+
 /// Fills interior holes surrounded by `true` pixels (preserving exterior background reachable from
-/// any image border). Used by Trace & Detach so interior highlights stay opaque.
-pub fn fill_interior_holes(mask: &[bool], width: usize, height: usize) -> Vec<bool> {
+/// any image border). Only holes of at most `max_hole_pixels` pixels are filled: pinholes from paper
+/// grain close up, while large enclosed regions (the inside of an eye, a mouth or a whole outline
+/// ring) stay hollow. Pass `usize::MAX` to fill every hole, as Trace & Detach does so interior
+/// highlights stay opaque.
+pub fn fill_interior_holes(mask: &[bool], width: usize, height: usize, max_hole_pixels: usize) -> Vec<bool> {
     let total = width * height;
     if width == 0 || height == 0 || mask.len() < total {
         return Vec::new();
@@ -701,7 +713,42 @@ pub fn fill_interior_holes(mask: &[bool], width: usize, height: usize) -> Vec<bo
             push(nx, ny, &mut exterior, &mut q);
         }
     }
-    exterior.into_iter().map(|e| !e).collect()
+    let mut out: Vec<bool> = mask[..total].to_vec();
+    let mut seen: Vec<bool> = exterior.iter().zip(mask).map(|(&e, &m)| e || m).collect();
+    let mut hole = Vec::new();
+    for start in 0..total {
+        if seen[start] {
+            continue;
+        }
+        // An unvisited gap that is not exterior: collect its 4-connected region.
+        hole.clear();
+        seen[start] = true;
+        hole.push(start);
+        let mut next = 0;
+        while next < hole.len() {
+            let i = hole[next];
+            next += 1;
+            let (x, y) = (i % width, i / width);
+            let neighbors = [
+                x.checked_sub(1).map(|nx| y * width + nx),
+                (x + 1 < width).then(|| y * width + x + 1),
+                y.checked_sub(1).map(|ny| ny * width + x),
+                (y + 1 < height).then(|| (y + 1) * width + x),
+            ];
+            for n in neighbors.into_iter().flatten() {
+                if !seen[n] {
+                    seen[n] = true;
+                    hole.push(n);
+                }
+            }
+        }
+        if hole.len() <= max_hole_pixels {
+            for &i in &hole {
+                out[i] = true;
+            }
+        }
+    }
+    out
 }
 
 /// Tight pixel crop rectangle `(x, y, width, height)`.
@@ -1054,7 +1101,7 @@ mod tests {
             let noise = (x * 7 + y * 13) % 29 == 0;
             if inside ^ noise { 20 } else { 245 }
         });
-        let raw = trace_rgba(&rgba, 64, 64, &TraceOptions { blur_sigma: 0.0, min_area_px: 1.0, ..TraceOptions::default() });
+        let raw = trace_rgba(&rgba, 64, 64, &TraceOptions { blur_sigma: 0.0, min_area_px: 0.1, ..TraceOptions::default() });
         let blurred = trace_rgba(&rgba, 64, 64, &TraceOptions { blur_sigma: 1.5, min_area_px: 4.0, ..TraceOptions::default() });
         assert!(raw.len() > blurred.len(), "expected blur to remove speckles: raw={} blurred={}", raw.len(), blurred.len());
         assert_eq!(blurred.len(), 1);
@@ -1104,7 +1151,7 @@ mod tests {
         assert_eq!(subject.iter().filter(|&&b| b).count(), 50);
 
         // fill_interior_holes on square 1 fills pixel (4,4) -> 25 pixels.
-        let filled = fill_interior_holes(&mask, 20, 20);
+        let filled = fill_interior_holes(&mask, 20, 20, usize::MAX);
         assert_eq!(filled.iter().filter(|&&b| b).count(), 25);
 
         // mask_to_masked_rgba crops tightly to (2, 2, 5, 5).
@@ -1216,6 +1263,109 @@ mod tests {
         assert!(m[0] && !m[7]);
     }
 
+    /// Pixel distance from `p` to the nearest mask boundary pixel centre (searching 4 px around).
+    fn boundary_distance(mask: &[bool], w: usize, h: usize, p: Point) -> f64 {
+        let (mx, my) = (p.x - 0.5, p.y - 0.5);
+        let on = |x: isize, y: isize| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask[y as usize * w + x as usize];
+        let mut best = f64::MAX;
+        for y in (my.floor() as isize - 4)..=(my.ceil() as isize + 4) {
+            for x in (mx.floor() as isize - 4)..=(mx.ceil() as isize + 4) {
+                let v = on(x, y);
+                if [(1, 0), (0, 1), (-1, 0), (0, -1)].iter().any(|&(dx, dy)| on(x + dx, y + dy) != v) {
+                    best = best.min((x as f64 - mx).hypot(y as f64 - my));
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn multi_contour_traces_have_no_stray_segments_or_border_overshoot() {
+        use crate::flatten::flatten;
+        let (w, h) = (96usize, 80usize);
+        let mut state = 12345u64;
+        let mut rnd = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as f64) / f64::from(1u32 << 31)
+        };
+        for trial in 0..60 {
+            let mut mask = vec![false; w * h];
+            for _ in 0..2 + (rnd() * 6.0) as usize {
+                let (cx, cy, r) = (rnd() * w as f64, rnd() * h as f64, 4.0 + rnd() * 20.0);
+                let ring = rnd() < 0.5;
+                for y in 0..h {
+                    for x in 0..w {
+                        let d = (x as f64 - cx).hypot(y as f64 - cy);
+                        if d <= r && (!ring || d >= r * 0.6) {
+                            mask[y * w + x] = true;
+                        }
+                    }
+                }
+            }
+            for (sigma, smoothing, outer_only) in [(0.0, 0.5, false), (0.0, 0.0, false), (0.8, 0.5, false), (1.5, 1.0, false), (1.0, 0.7, true)] {
+                let opts = TraceOptions { blur_sigma: sigma, smoothing, outer_only, min_area_px: 0.0, ..TraceOptions::default() };
+                for path in trace_soft_mask(&mask, w, h, &opts) {
+                    for pl in flatten(&path, 0.05) {
+                        let n = pl.points.len();
+                        for i in 0..n {
+                            let (a, b) = (pl.points[i], pl.points[(i + 1) % n]);
+                            let ctx = format!("trial {trial} sigma {sigma} smoothing {smoothing}: {a:?} -> {b:?}");
+                            for p in [a, b] {
+                                assert!(p.x >= -1.0 && p.y >= -1.0 && p.x <= w as f64 + 1.0 && p.y <= h as f64 + 1.0, "left the image: {ctx}");
+                            }
+                            // Blurring legitimately moves contours of thin features, so only the exact
+                            // (unblurred) trace is held to the pixel boundary.
+                            let d = if sigma == 0.0 { boundary_distance(&mask, w, h, a.midpoint(b)) } else { 0.0 };
+                            assert!(d <= 2.0, "stray segment {d:.2} px from any edge: {ctx}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_pinholes_fill_while_large_outline_rings_stay_hollow() {
+        // A 40x40 black outline ring (3 px thick) with a 34x34 hollow inside (1156 px), a pinhole
+        // in its thickness, and an eye-sized 20x20 hole in a solid block.
+        let (w, h) = (100usize, 50usize);
+        let mut mask = bitmap(w, h, |x, y| {
+            let ring = (2..42).contains(&x) && (2..42).contains(&y) && !((5..39).contains(&x) && (5..39).contains(&y));
+            let block = (50..90).contains(&x) && (5..45).contains(&y) && !((60..80).contains(&x) && (15..35).contains(&y));
+            ring || block
+        });
+        mask[3 * w + 20] = false; // paper-grain pinhole inside the ring's stroke
+        mask[10 * w + 55] = false; // pinhole inside the solid block
+        let filled = fill_interior_holes(&mask, w, h, DEFAULT_MAX_HOLE_PIXELS);
+        assert!(filled[3 * w + 20] && filled[10 * w + 55], "single-pixel pinholes are filled");
+        assert!(!filled[20 * w + 20], "the inside of the outline ring stays a hollow cut-out");
+        assert!(!filled[25 * w + 70], "a 400 px eye stays hollow at the default 250 px limit");
+        let all = fill_interior_holes(&mask, w, h, usize::MAX);
+        assert!(all[20 * w + 20] && all[25 * w + 70], "usize::MAX fills every hole");
+        let solid_ring = filled.iter().filter(|&&b| b).count();
+        assert_eq!(solid_ring, mask.iter().filter(|&&b| b).count() + 2);
+    }
+
+    #[test]
+    fn hole_limit_is_inclusive_and_never_fills_the_exterior() {
+        let (w, h) = (20usize, 20usize);
+        // 3x3 hole (9 px) in a 9x9 block, plus an open notch that reaches the image border.
+        let mask = bitmap(w, h, |x, y| (4..13).contains(&x) && (4..13).contains(&y) && !((7..10).contains(&x) && (7..10).contains(&y)) && !(x == 4 && y == 4));
+        assert_eq!(fill_interior_holes(&mask, w, h, 9).iter().filter(|&&b| b).count(), 9 * 9 - 1, "9 px hole fits a limit of 9");
+        assert_eq!(fill_interior_holes(&mask, w, h, 8).iter().filter(|&&b| b).count(), 9 * 9 - 1 - 9, "limit of 8 leaves it hollow");
+        assert!(!fill_interior_holes(&mask, w, h, usize::MAX)[0], "the exterior never fills");
+        assert!(fill_interior_holes(&[], 0, 0, 5).is_empty());
+    }
+    #[test]
+    fn shapes_touching_the_border_are_closed_on_the_border() {
+        let (w, h) = (30usize, 20usize);
+        let mask = bitmap(w, h, |x, y| (5..15).contains(&x) && y < 10);
+        let paths = trace_soft_mask(&mask, w, h, &TraceOptions { smoothing: 0.0, min_area_px: 0.0, ..TraceOptions::default() });
+        assert_eq!(paths.len(), 1);
+        let r = kurbo::Shape::bounding_box(&paths[0]);
+        assert!((r.y0 - 0.0).abs() < 1e-9, "top edge sits on the image border, got {}", r.y0);
+        assert!((r.x0 - 5.0).abs() < 1e-9 && (r.x1 - 15.0).abs() < 1e-9 && (r.y1 - 10.0).abs() < 1e-9, "{r:?}");
+    }
     #[test]
     fn exterior_background_mask_keeps_enclosed_white() {
         // 12x12 white page with a red ring (3..9) that encloses a white 4x4 core (4..8).

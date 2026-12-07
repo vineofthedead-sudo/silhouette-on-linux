@@ -482,6 +482,52 @@ impl Editor {
         })
     }
 
+    /// Updates the colour adjustments of `source` without recording history (pair with
+    /// [`Editor::commit_edit`] using a snapshot taken when the slider drag began).
+    pub fn set_image_adjustments_live(&mut self, source: ObjectId, adjustments: ImageAdjustments) -> bool {
+        match self.doc.find_mut(source).map(|o| &mut o.kind) {
+            Some(ObjectKind::Image(img)) => {
+                img.adjustments = adjustments.clamped();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets the colour adjustments of `source` as one undoable edit. The encoded pixels, the
+    /// crop and the extraction mask are not touched.
+    pub fn set_image_adjustments(&mut self, source: ObjectId, adjustments: ImageAdjustments) -> Result<(), EditError> {
+        let adjustments = adjustments.clamped();
+        match self.doc.find(source).map(|o| &o.kind) {
+            Some(ObjectKind::Image(img)) if img.adjustments == adjustments => {
+                return Err(EditError::NotApplicable("The image already has these adjustments"));
+            }
+            Some(ObjectKind::Image(_)) => {}
+            _ => return Err(EditError::NotApplicable("Adjustments need a placed image")),
+        }
+        self.apply("Image Adjustments", |d, _| {
+            if let Some(ObjectKind::Image(img)) = d.find_mut(source).map(|o| &mut o.kind) {
+                img.adjustments = adjustments;
+            }
+            Ok(())
+        })
+    }
+
+    /// Restores the original colours of `source` as one undoable edit.
+    pub fn reset_image_adjustments(&mut self, source: ObjectId) -> Result<(), EditError> {
+        match self.doc.find(source).map(|o| &o.kind) {
+            Some(ObjectKind::Image(img)) if !img.adjustments.is_identity() => {}
+            Some(ObjectKind::Image(_)) => return Err(EditError::NotApplicable("The image has no adjustments to reset")),
+            _ => return Err(EditError::NotApplicable("Adjustments need a placed image")),
+        }
+        self.apply("Reset Image Adjustments", |d, _| {
+            if let Some(ObjectKind::Image(img)) = d.find_mut(source).map(|o| &mut o.kind) {
+                img.adjustments = ImageAdjustments::default();
+            }
+            Ok(())
+        })
+    }
+
     /// The editable path of a single, ungrouped path object in its own coordinates.
     pub fn path_nodes(&self, id: ObjectId) -> Option<NodePath> {
         match &self.doc.find(id)?.kind {
@@ -775,6 +821,8 @@ mod tests {
             rect: [0.0, 0.0, 50.0, 50.0],
             consumed_mask: None,
             crop_rect: None,
+            adjustments: crate::model::ImageAdjustments::default(),
+            adjusted: crate::model::AdjustedCache::default(),
         };
         let mut o = Object::image("Picture", layer, img);
         o.transform = Affine::translate((20.0, 30.0));
@@ -804,6 +852,8 @@ mod tests {
             rect: [0.0, 0.0, 100.0, 100.0],
             consumed_mask: None,
             crop_rect: None,
+            adjustments: crate::model::ImageAdjustments::default(),
+            adjusted: crate::model::AdjustedCache::default(),
         };
         let o = Object::image("Catalog", base_layer, img);
         let src = o.id;
@@ -883,6 +933,8 @@ mod tests {
             rect: [0.0, 0.0, 100.0, 100.0],
             consumed_mask: None,
             crop_rect: None,
+            adjustments: crate::model::ImageAdjustments::default(),
+            adjusted: crate::model::AdjustedCache::default(),
         };
         let o = Object::image("Catalog", layer, img);
         let id = o.id;
@@ -1082,5 +1134,141 @@ mod tests {
         assert_eq!(ed.doc.objects.len(), 24 * 24);
         assert_eq!(ed.undo().as_deref(), Some("Fill Page"));
         assert_eq!(ed.doc.objects.len(), 1);
+    }
+
+    fn image_state(ed: &Editor, id: ObjectId) -> (ImageAdjustments, Option<[f64; 4]>, Option<(usize, usize)>) {
+        match &ed.doc.find(id).unwrap().kind {
+            ObjectKind::Image(i) => (i.adjustments, i.crop_rect, i.consumed_mask.as_ref().map(|m| (m.len(), m.iter().filter(|&&v| v >= 128).count()))),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn adjustments_and_crop_survive_extract_and_undo_redo_with_an_aligned_mask() {
+        let mut ed = Editor::new(Document::default());
+        let layer = ed.doc.default_layer();
+        let src = picture(&mut ed, layer);
+        let adj = ImageAdjustments { saturation: -40.0, contrast: 15.0, brightness: 10.0 };
+        let crop = [0.1, 0.1, 0.9, 0.9];
+        ed.set_image_adjustments(src, adj).unwrap();
+        ed.set_image_crop(src, Some(crop)).unwrap();
+        assert_eq!(image_state(&ed, src), (adj, Some(crop), None));
+
+        let red = Rgba::rgb(200, 30, 30);
+        let sq = Rect::new(0.0, 0.0, 3.0, 3.0).to_path(0.0);
+        ed.extract_to_layer(src, &[sq], (10, 10), &square_mask(0, 3), 0, "Red", red).unwrap();
+        let (a, c, m) = image_state(&ed, src);
+        assert_eq!((a, c), (adj, Some(crop)), "extracting must not disturb the colours or the crop");
+        let (len, punched) = m.expect("extraction records what it consumed");
+        assert_eq!(len, 100, "the mask stays one byte per source pixel");
+        assert!(punched > 0);
+
+        // A later adjustment change keeps the mask exactly where it was.
+        let stronger = ImageAdjustments { saturation: 60.0, ..adj };
+        ed.set_image_adjustments(src, stronger).unwrap();
+        assert_eq!(image_state(&ed, src), (stronger, Some(crop), Some((len, punched))));
+        assert!(ed.set_image_adjustments(src, stronger).is_err(), "an unchanged value records nothing");
+
+        assert_eq!(ed.undo().as_deref(), Some("Image Adjustments"));
+        assert_eq!(image_state(&ed, src), (adj, Some(crop), Some((len, punched))));
+        assert!(ed.undo().is_some());
+        assert_eq!(image_state(&ed, src), (adj, Some(crop), None), "undoing the extraction frees its pixels only");
+        assert_eq!(ed.undo().as_deref(), Some("Crop Image"));
+        assert_eq!(image_state(&ed, src), (adj, None, None));
+        assert_eq!(ed.undo().as_deref(), Some("Image Adjustments"));
+        assert!(image_state(&ed, src).0.is_identity());
+
+        for _ in 0..4 {
+            assert!(ed.redo().is_some());
+        }
+        assert_eq!(image_state(&ed, src), (stronger, Some(crop), Some((len, punched))));
+
+        assert_eq!(ed.reset_image_adjustments(src), Ok(()));
+        assert_eq!(image_state(&ed, src), (ImageAdjustments::default(), Some(crop), Some((len, punched))));
+        assert!(ed.reset_image_adjustments(src).is_err());
+        ed.set_image_crop(src, None).unwrap();
+        assert_eq!(image_state(&ed, src).1, None);
+        assert_eq!(image_state(&ed, src).2, Some((len, punched)), "Reset Crop keeps the extraction mask");
+    }
+
+    #[test]
+    fn live_adjustment_edits_commit_as_one_undo_step() {
+        let mut ed = Editor::new(Document::default());
+        let layer = ed.doc.default_layer();
+        let src = picture(&mut ed, layer);
+        let before = ed.doc.clone();
+        for s in [10.0, 40.0, 250.0] {
+            assert!(ed.set_image_adjustments_live(src, ImageAdjustments { saturation: s, ..ImageAdjustments::default() }));
+        }
+        assert_eq!(image_state(&ed, src).0.saturation, 100.0, "values are clamped to the slider range");
+        ed.commit_edit("Image Adjustments", before);
+        assert_eq!(ed.undo().as_deref(), Some("Image Adjustments"));
+        assert!(image_state(&ed, src).0.is_identity());
+        assert!(!ed.set_image_adjustments_live(Uuid::new_v4(), ImageAdjustments::default()));
+    }
+
+    #[test]
+    fn adjusted_pixels_are_cached_per_setting_and_shared_with_clones() {
+        use std::cell::Cell;
+        use std::sync::Arc;
+        let mut ed = Editor::new(Document::default());
+        let layer = ed.doc.default_layer();
+        let src = picture(&mut ed, layer);
+        let decoded = Cell::new(0);
+        let decode = || {
+            decoded.set(decoded.get() + 1);
+            Some([200u8, 50, 50, 255].repeat(100))
+        };
+        let img = |ed: &Editor| match &ed.doc.find(src).unwrap().kind {
+            ObjectKind::Image(i) => i.clone(),
+            _ => unreachable!(),
+        };
+
+        let plain = img(&ed).adjusted_rgba(decode).unwrap();
+        img(&ed).adjusted_rgba(decode).unwrap();
+        assert_eq!(decoded.get(), 2, "without adjustments there is nothing worth caching");
+        assert_eq!(&plain[..4], &[200, 50, 50, 255]);
+
+        ed.set_image_adjustments(src, ImageAdjustments { saturation: -100.0, contrast: 0.0, brightness: 20.0 }).unwrap();
+        let image = match &ed.doc.find(src).unwrap().kind {
+            ObjectKind::Image(i) => i,
+            _ => unreachable!(),
+        };
+        let first = image.adjusted_rgba(decode).unwrap();
+        let again = image.adjusted_rgba(decode).unwrap();
+        assert_eq!(decoded.get(), 3, "the second request reuses the adjusted buffer");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(first.len(), 400, "adjusting never changes the pixel grid");
+        assert!(first.chunks(4).all(|p| p[3] == 255), "alpha is untouched");
+        assert!(first[0].abs_diff(first[1]) <= 1 && first[1].abs_diff(first[2]) <= 1, "fully desaturated is grey");
+        assert_ne!(&first[..4], &plain[..4]);
+
+        let snapshot = image.clone();
+        assert!(Arc::ptr_eq(&snapshot.adjusted_rgba(decode).unwrap(), &first), "an undo snapshot shares the buffer");
+        assert_eq!(decoded.get(), 3);
+
+        ed.set_image_adjustments(src, ImageAdjustments { saturation: -100.0, contrast: 0.0, brightness: 30.0 }).unwrap();
+        let changed = match &ed.doc.find(src).unwrap().kind {
+            ObjectKind::Image(i) => i.adjusted_rgba(decode).unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(decoded.get(), 4, "a new setting rebuilds the pixels");
+        assert_ne!(changed[0], first[0]);
+    }
+
+    #[test]
+    fn adjustments_round_trip_through_the_native_file_and_identity_is_not_written() {
+        let mut ed = Editor::new(Document::default());
+        let layer = ed.doc.default_layer();
+        let src = picture(&mut ed, layer);
+        assert!(!ed.doc.to_json().unwrap().contains("adjustments"));
+        let adj = ImageAdjustments { saturation: 25.0, contrast: -10.0, brightness: 5.0 };
+        ed.set_image_adjustments(src, adj).unwrap();
+        let json = ed.doc.to_json().unwrap();
+        assert!(json.contains("adjustments"));
+        let back = Document::from_json(&json).unwrap();
+        let ObjectKind::Image(i) = &back.find(src).unwrap().kind else { panic!("image lost") };
+        assert_eq!(i.adjustments, adj);
+        assert_eq!(i.width_px * i.height_px, 100);
     }
 }

@@ -168,7 +168,46 @@ pub struct Canvas {
     wand_overlay: Option<(ObjectId, egui::TextureHandle)>,
     /// Active interactive Crop Image target (draggable edge/corner handles).
     pub crop_image: Option<ObjectId>,
-    crop_drag: Option<(usize, ss_doc::Document)>,
+    /// The crop rectangle being drawn, as UV of the whole image; the document only changes on Apply.
+    crop_pending: Option<[f64; 4]>,
+    crop_drag: Option<CropDrag>,
+}
+
+/// What the pointer is doing while the crop rectangle is edited.
+#[derive(Debug, Clone, Copy)]
+enum CropDrag {
+    /// Moving one of the eight edge and corner handles.
+    Handle(usize),
+    /// Drawing a fresh rectangle from the press point.
+    New { anchor: (f64, f64), prior: [f64; 4] },
+}
+
+/// Smallest crop side, as a fraction of the image.
+const MIN_CROP_SPAN: f64 = 0.02;
+
+/// The crop rectangle `[u0, v0, u1, v1]` after the pointer moved to `(u, v)` (both in `0..=1`).
+fn drag_crop_rect(drag: CropDrag, current: [f64; 4], (u, v): (f64, f64)) -> [f64; 4] {
+    match drag {
+        CropDrag::Handle(idx) => {
+            let (fx, fy) = HANDLES[idx];
+            let [mut u0, mut v0, mut u1, mut v1] = current;
+            if fx == 0.0 {
+                u0 = u.min(u1 - MIN_CROP_SPAN);
+            } else if fx == 1.0 {
+                u1 = u.max(u0 + MIN_CROP_SPAN);
+            }
+            if fy == 0.0 {
+                v0 = v.min(v1 - MIN_CROP_SPAN);
+            } else if fy == 1.0 {
+                v1 = v.max(v0 + MIN_CROP_SPAN);
+            }
+            [u0.max(0.0), v0.max(0.0), u1.min(1.0), v1.min(1.0)]
+        }
+        CropDrag::New { anchor, prior } => {
+            let r = [anchor.0.min(u), anchor.1.min(v), anchor.0.max(u), anchor.1.max(v)];
+            if r[2] - r[0] >= MIN_CROP_SPAN && r[3] - r[1] >= MIN_CROP_SPAN { r } else { prior }
+        }
+    }
 }
 
 impl Default for Canvas {
@@ -197,6 +236,7 @@ impl Default for Canvas {
             wand_click: None,
             wand_overlay: None,
             crop_image: None,
+            crop_pending: None,
             crop_drag: None,
         }
     }
@@ -221,6 +261,7 @@ fn content_key(o: &Object, h: &mut DefaultHasher) {
         ObjectKind::Image(img) => {
             img.rect.map(f64::to_bits).hash(h);
             img.crop_rect.map(|c| c.map(f64::to_bits)).hash(h);
+            img.adjustments.key().hash(h);
         }
     }
 }
@@ -269,6 +310,7 @@ fn bytes_key(b: &[u8], w: u32, h_px: u32) -> u64 {
 fn image_key(img: &ImageData) -> u64 {
     let mut h = DefaultHasher::new();
     bytes_key(&img.encoded, img.width_px, img.height_px).hash(&mut h);
+    img.adjustments.key().hash(&mut h);
     if let Some(mask) = &img.consumed_mask {
         mask.len().hash(&mut h);
         let consumed = mask.iter().filter(|&&v| v >= 128).count();
@@ -290,12 +332,27 @@ fn decode_bytes(encoded: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
 }
 
+/// Full-resolution RGBA of `img` with its adjustments applied (before crop and consumed mask),
+/// shared through the image's own cache. Returns the pixel size alongside.
+pub(crate) fn adjusted_full_rgba(img: &ImageData) -> Option<(Arc<Vec<u8>>, usize, usize)> {
+    let (w, h) = (img.width_px as usize, img.height_px as usize);
+    let rgba = img.adjusted_rgba(|| {
+        let d = image::load_from_memory(&img.encoded).ok()?.to_rgba8();
+        ((d.width() as usize, d.height() as usize) == (w, h)).then(|| d.into_raw())
+    })?;
+    Some((rgba, w, h))
+}
+
 pub(crate) fn decode_image(img: &ImageData) -> Option<egui::ColorImage> {
-    let mut decoded = image::load_from_memory(&img.encoded).ok()?;
-    if decoded.width() > MAX_TEXTURE_SIDE || decoded.height() > MAX_TEXTURE_SIDE {
-        decoded = decoded.thumbnail(MAX_TEXTURE_SIDE, MAX_TEXTURE_SIDE);
-    }
-    let mut rgba = decoded.to_rgba8();
+    let oversize = img.width_px > MAX_TEXTURE_SIDE || img.height_px > MAX_TEXTURE_SIDE;
+    let mut rgba = if oversize {
+        let mut decoded = image::load_from_memory(&img.encoded).ok()?.thumbnail(MAX_TEXTURE_SIDE, MAX_TEXTURE_SIDE).to_rgba8();
+        img.adjustments.apply(decoded.as_mut());
+        decoded
+    } else {
+        let (adjusted, w, h) = adjusted_full_rgba(img)?;
+        image::RgbaImage::from_raw(w as u32, h as u32, adjusted.as_ref().clone())?
+    };
     let (w, h) = (rgba.width() as usize, rgba.height() as usize);
     if let Some(mask) = &img.consumed_mask {
         ss_geom::trace::apply_consumed_mask_to_rgba(rgba.as_mut(), w, h, mask, img.width_px as usize, img.height_px as usize);
@@ -339,6 +396,49 @@ impl Canvas {
         }
     }
 
+    /// Starts interactive cropping of image `id`. The rectangle starts at the current crop.
+    pub fn begin_crop(&mut self, editor: &Editor, id: ObjectId) {
+        let uv = match editor.doc.find(id).map(|o| &o.kind) {
+            Some(ObjectKind::Image(img)) => img.crop_uv(),
+            _ => return,
+        };
+        self.crop_image = Some(id);
+        self.crop_pending = Some(uv);
+        self.crop_drag = None;
+    }
+
+    /// Leaves crop mode without touching the document.
+    pub fn cancel_crop(&mut self) {
+        self.crop_image = None;
+        self.crop_pending = None;
+        self.crop_drag = None;
+    }
+
+    /// The rectangle (UV of the whole image) that Apply Crop would use, while cropping.
+    pub fn pending_crop(&self) -> Option<[f64; 4]> {
+        self.crop_image.and(self.crop_pending)
+    }
+
+    /// Applies the drawn rectangle as one undoable "Crop Image" edit and leaves crop mode.
+    /// Returns whether the crop changed.
+    pub fn apply_crop(&mut self, editor: &mut Editor) -> Result<bool, String> {
+        let (Some(id), Some(pending)) = (self.crop_image, self.crop_pending) else { return Ok(false) };
+        self.cancel_crop();
+        let Some(ObjectKind::Image(img)) = editor.doc.find(id).map(|o| &o.kind) else { return Ok(false) };
+        let full = pending.iter().zip([0.0, 0.0, 1.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-6);
+        let target = (!full).then_some(pending);
+        let same = match (img.crop_rect, target) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9),
+            _ => false,
+        };
+        if same {
+            return Ok(false);
+        }
+        editor.set_image_crop(id, target).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     pub fn fit_to(&mut self, r: Rect) {
         self.pending_fit = Some(r);
         self.auto_fit = Some(r);
@@ -364,8 +464,7 @@ impl Canvas {
         self.overlay.clear();
         self.trace_preview.clear();
         self.clear_wand_overlay();
-        self.crop_image = None;
-        self.crop_drag = None;
+        self.cancel_crop();
         self.wand_click = None;
     }
 
@@ -728,10 +827,8 @@ impl Canvas {
             let (esc, enter) = ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
             if esc {
                 if self.crop_image.is_some() {
-                    if let Some((_, before)) = self.crop_drag.take() {
-                        editor.doc = before;
-                    }
-                    self.crop_image = None;
+                    self.cancel_crop();
+                    *status = "Crop cancelled".into();
                 } else if matches!(self.drag, Drag::None) && self.points.is_empty() {
                     editor.selection.clear();
                 }
@@ -740,11 +837,12 @@ impl Canvas {
                 tool_state.cancel();
             }
             if enter {
-                if self.crop_image.take().is_some() {
-                    if let Some((_, before)) = self.crop_drag.take() {
-                        editor.commit_edit("Crop Image", before);
-                    }
-                    *status = "Image crop applied".into();
+                if self.crop_image.is_some() {
+                    *status = match self.apply_crop(editor) {
+                        Ok(true) => "Image crop applied".into(),
+                        Ok(false) => "Crop unchanged".into(),
+                        Err(e) => format!("Crop Image: {e}"),
+                    };
                 } else if tool == Tool::Polyline {
                     self.finish_polyline(editor, layer, false);
                 }
@@ -791,54 +889,46 @@ impl Canvas {
             }
 
             if let Some(cid) = self.crop_image {
-                if let Some((full_rect, vis_rect, transform, cur_uv)) = editor.doc.find(cid).and_then(|o| match &o.kind {
-                    ObjectKind::Image(img) => Some((img.placement(), img.visible_placement(), o.transform, img.crop_uv())),
+                if let Some((full_rect, cur_uv, transform)) = editor.doc.find(cid).and_then(|o| match &o.kind {
+                    ObjectKind::Image(img) => Some((img.placement(), img.crop_uv(), o.transform)),
                     _ => None,
                 }) {
-                    if resp.drag_started_by(PointerButton::Primary)
+                    let pending = *self.crop_pending.get_or_insert(cur_uv);
+                    let usable = transform.determinant().abs() > 1e-12 && full_rect.width() > 0.0 && full_rect.height() > 0.0;
+                    let to_uv = |pd: Point| -> (f64, f64) {
+                        let local = transform.inverse() * pd;
+                        (((local.x - full_rect.x0) / full_rect.width()).clamp(0.0, 1.0), ((local.y - full_rect.y0) / full_rect.height()).clamp(0.0, 1.0))
+                    };
+                    if usable
+                        && resp.drag_started_by(PointerButton::Primary)
                         && let Some(ps) = press
                     {
                         let hit = HANDLES.iter().enumerate().find_map(|(i, &(fx, fy))| {
-                            let p = self.view.to_screen(origin, transform * Point::new(vis_rect.x0 + vis_rect.width() * fx, vis_rect.y0 + vis_rect.height() * fy));
-                            (p.distance(ps) <= PICK_PX as f32 + 2.0).then_some(i)
+                            let local = Point::new(
+                                full_rect.x0 + full_rect.width() * (pending[0] + (pending[2] - pending[0]) * fx),
+                                full_rect.y0 + full_rect.height() * (pending[1] + (pending[3] - pending[1]) * fy),
+                            );
+                            let p = self.view.to_screen(origin, transform * local);
+                            (p.distance(ps) <= PICK_PX as f32 + 3.0).then_some(i)
                         });
-                        if let Some(idx) = hit {
-                            self.crop_drag = Some((idx, editor.doc.clone()));
-                        }
+                        self.crop_drag = match (hit, press_doc) {
+                            (Some(idx), _) => Some(CropDrag::Handle(idx)),
+                            (None, Some(pd)) => Some(CropDrag::New { anchor: to_uv(pd), prior: pending }),
+                            _ => None,
+                        };
                     }
-                    if resp.dragged_by(PointerButton::Primary)
-                        && let Some((idx, _)) = &self.crop_drag
+                    if usable
+                        && resp.dragged_by(PointerButton::Primary)
+                        && let Some(drag) = self.crop_drag
                         && let Some(pd) = pointer_doc
-                        && transform.determinant().abs() > 1e-12
-                        && full_rect.width() > 0.0
-                        && full_rect.height() > 0.0
                     {
-                        let local = transform.inverse() * pd;
-                        let u = ((local.x - full_rect.x0) / full_rect.width()).clamp(0.0, 1.0);
-                        let v_coord = ((local.y - full_rect.y0) / full_rect.height()).clamp(0.0, 1.0);
-                        let (fx, fy) = HANDLES[*idx];
-                        let [mut u0, mut v0, mut u1, mut v1] = cur_uv;
-                        if fx == 0.0 {
-                            u0 = u.min(u1 - 0.02);
-                        } else if fx == 1.0 {
-                            u1 = u.max(u0 + 0.02);
-                        }
-                        if fy == 0.0 {
-                            v0 = v_coord.min(v1 - 0.02);
-                        } else if fy == 1.0 {
-                            v1 = v_coord.max(v0 + 0.02);
-                        }
-                        editor.set_image_crop_live(cid, Some([u0, v0, u1, v1]));
+                        self.crop_pending = Some(drag_crop_rect(drag, pending, to_uv(pd)));
                     }
-                    if resp.drag_stopped_by(PointerButton::Primary)
-                        && let Some((_, before)) = self.crop_drag.take()
-                    {
-                        editor.commit_edit("Crop Image", before);
-                        *status = "Cropped image".into();
+                    if resp.drag_stopped_by(PointerButton::Primary) && self.crop_drag.take().is_some() {
+                        *status = "Crop rectangle set. Press Enter or Apply Crop to keep it, Esc to cancel".into();
                     }
                 } else {
-                    self.crop_image = None;
-                    self.crop_drag = None;
+                    self.cancel_crop();
                 }
             } else {
             match tool {
@@ -1636,24 +1726,28 @@ impl Canvas {
             && let Some(obj) = editor.doc.find(cid)
             && let ObjectKind::Image(img) = &obj.kind
         {
+            let fr = img.placement();
+            let [u0, v0, u1, v1] = self.crop_pending.unwrap_or_else(|| img.crop_uv());
+            let sub = Rect::new(fr.x0 + fr.width() * u0, fr.y0 + fr.height() * v0, fr.x0 + fr.width() * u1, fr.y0 + fr.height() * v1);
             if let Some(Some(tex)) = self.textures.get(&image_key(img)) {
-                painter.add(self.textured_quad_uv(
-                    origin,
-                    tex.id(),
-                    img.placement(),
-                    [0.0, 0.0, 1.0, 1.0],
-                    obj.transform,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 70),
-                ));
+                // Everything outside the rectangle is darkened; the inside is redrawn at full brightness.
+                painter.add(self.textured_quad_uv(origin, tex.id(), fr, [0.0, 0.0, 1.0, 1.0], obj.transform, Color32::from_gray(70)));
+                painter.add(self.textured_quad_uv(origin, tex.id(), sub, [u0, v0, u1, v1], obj.transform, Color32::WHITE));
             }
-            let vr = img.visible_placement();
-            let corners = [(vr.x0, vr.y0), (vr.x1, vr.y0), (vr.x1, vr.y1), (vr.x0, vr.y1), (vr.x0, vr.y0)]
-                .map(|(x, y)| v.to_screen(origin, obj.transform * Point::new(x, y)));
-            painter.extend(Shape::dashed_line(&corners, Stroke::new(2.0, Color32::from_rgb(0xff, 0xb0, 0x20)), 6.0, 4.0));
+            let amber = Color32::from_rgb(0xff, 0xb0, 0x20);
+            let at = |x: f64, y: f64| v.to_screen(origin, obj.transform * Point::new(x, y));
+            let corners = [(sub.x0, sub.y0), (sub.x1, sub.y0), (sub.x1, sub.y1), (sub.x0, sub.y1), (sub.x0, sub.y0)].map(|(x, y)| at(x, y));
+            painter.add(Shape::line(corners.to_vec(), Stroke::new(3.0, Color32::from_black_alpha(160))));
+            painter.extend(Shape::dashed_line(&corners, Stroke::new(2.0, amber), 6.0, 4.0));
+            let guide = Stroke::new(1.0, Color32::from_white_alpha(90));
+            for t in [1.0 / 3.0, 2.0 / 3.0] {
+                painter.line_segment([at(sub.x0 + sub.width() * t, sub.y0), at(sub.x0 + sub.width() * t, sub.y1)], guide);
+                painter.line_segment([at(sub.x0, sub.y0 + sub.height() * t), at(sub.x1, sub.y0 + sub.height() * t)], guide);
+            }
             for (fx, fy) in HANDLES {
-                let p = v.to_screen(origin, obj.transform * Point::new(vr.x0 + vr.width() * fx, vr.y0 + vr.height() * fy));
+                let p = at(sub.x0 + sub.width() * fx, sub.y0 + sub.height() * fy);
                 let hr = egui::Rect::from_center_size(p, vec2(9.0, 9.0));
-                painter.rect_filled(hr, 1.0, Color32::from_rgb(0xff, 0xb0, 0x20));
+                painter.rect_filled(hr, 1.0, amber);
                 painter.rect_stroke(hr, 1.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
             }
         }
@@ -1755,5 +1849,89 @@ mod tests {
             assert!(tl.x >= canvas.min.x && tl.y >= canvas.min.y);
             assert!(br.x <= canvas.max.x && br.y <= canvas.max.y);
         }
+    }
+
+    fn image_editor() -> (Editor, ObjectId) {
+        let mut ed = Editor::new(Document::default());
+        let layer = ed.doc.default_layer();
+        let img = ImageData {
+            encoded: Default::default(),
+            width_px: 100,
+            height_px: 100,
+            rect: [0.0, 0.0, 100.0, 100.0],
+            consumed_mask: None,
+            crop_rect: None,
+            adjustments: Default::default(),
+            adjusted: Default::default(),
+        };
+        let id = ed.add(Object::image("Photo", layer, img));
+        (ed, id)
+    }
+
+    fn crop_of(ed: &Editor, id: ObjectId) -> Option<[f64; 4]> {
+        match &ed.doc.find(id).unwrap().kind {
+            ObjectKind::Image(i) => i.crop_rect,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn crop_rectangle_follows_handles_and_new_drags() {
+        let full = [0.0, 0.0, 1.0, 1.0];
+        // Corner handle 0 is the top-left; the opposite corner stays put.
+        assert_eq!(drag_crop_rect(CropDrag::Handle(0), full, (0.3, 0.2)), [0.3, 0.2, 1.0, 1.0]);
+        // Edge handles move one side only: 3 is the right edge, 5 the bottom edge.
+        assert_eq!(drag_crop_rect(CropDrag::Handle(3), [0.2, 0.2, 0.8, 0.8], (0.6, 0.9)), [0.2, 0.2, 0.6, 0.8]);
+        assert_eq!(drag_crop_rect(CropDrag::Handle(5), [0.2, 0.2, 0.8, 0.8], (0.1, 0.5)), [0.2, 0.2, 0.8, 0.5]);
+        // An edge cannot cross the opposite one: a minimum span remains.
+        let squeezed = drag_crop_rect(CropDrag::Handle(3), [0.5, 0.2, 0.8, 0.8], (0.0, 0.5));
+        assert!((squeezed[2] - squeezed[0] - MIN_CROP_SPAN).abs() < 1e-12);
+        // A new drag can run in any direction and starts from the press point.
+        let new = CropDrag::New { anchor: (0.6, 0.8), prior: full };
+        assert_eq!(drag_crop_rect(new, full, (0.2, 0.3)), [0.2, 0.3, 0.6, 0.8]);
+        assert_eq!(drag_crop_rect(new, full, (0.9, 1.0)), [0.6, 0.8, 0.9, 1.0]);
+        // A click or a sliver keeps the previous rectangle instead of collapsing the crop.
+        assert_eq!(drag_crop_rect(new, full, (0.601, 0.8)), full);
+    }
+
+    #[test]
+    fn crop_mode_applies_once_cancels_cleanly_and_resets() {
+        let (mut ed, id) = image_editor();
+        let mut canvas = Canvas::default();
+
+        // Cancelling leaves the document and the undo history alone.
+        let before = ed.doc.clone();
+        canvas.begin_crop(&ed, id);
+        assert_eq!(canvas.pending_crop(), Some([0.0, 0.0, 1.0, 1.0]));
+        canvas.crop_pending = Some([0.25, 0.25, 0.75, 0.75]);
+        assert_eq!(crop_of(&ed, id), None, "the document only changes on Apply");
+        canvas.cancel_crop();
+        assert_eq!(canvas.pending_crop(), None);
+        assert_eq!(canvas.apply_crop(&mut ed), Ok(false));
+        assert_eq!(ed.doc, before);
+
+        // Apply records exactly one undo step.
+        canvas.begin_crop(&ed, id);
+        canvas.crop_pending = Some([0.25, 0.25, 0.75, 0.75]);
+        assert_eq!(canvas.apply_crop(&mut ed), Ok(true));
+        assert_eq!(canvas.crop_image, None, "applying leaves crop mode");
+        assert_eq!(crop_of(&ed, id), Some([0.25, 0.25, 0.75, 0.75]));
+
+        // Re-entering starts from the current crop; applying it unchanged records nothing.
+        canvas.begin_crop(&ed, id);
+        assert_eq!(canvas.pending_crop(), Some([0.25, 0.25, 0.75, 0.75]));
+        assert_eq!(canvas.apply_crop(&mut ed), Ok(false));
+
+        // Dragging back out to the whole image removes the crop.
+        canvas.begin_crop(&ed, id);
+        canvas.crop_pending = Some([0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(canvas.apply_crop(&mut ed), Ok(true));
+        assert_eq!(crop_of(&ed, id), None);
+
+        assert_eq!(ed.undo().as_deref(), Some("Crop Image"));
+        assert_eq!(crop_of(&ed, id), Some([0.25, 0.25, 0.75, 0.75]));
+        assert_eq!(ed.undo().as_deref(), Some("Crop Image"));
+        assert_eq!(crop_of(&ed, id), None);
+        assert_eq!(ed.undo().as_deref(), Some("Add"), "nothing else was recorded");
     }
 }

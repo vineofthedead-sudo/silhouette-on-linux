@@ -1054,7 +1054,7 @@ fn load_image(path: &Path) -> Result<ImageData, String> {
     if width_px == 0 || height_px == 0 {
         return Err("the image is empty".into());
     }
-    Ok(ImageData { encoded: encoded.into(), width_px, height_px, rect: [0.0; 4], consumed_mask: None, crop_rect: None })
+    Ok(ImageData { encoded: encoded.into(), width_px, height_px, rect: [0.0; 4], consumed_mask: None, crop_rect: None, adjustments: ss_doc::ImageAdjustments::default(), adjusted: ss_doc::AdjustedCache::default() })
 }
 
 fn display_name(p: &Path) -> String {
@@ -1135,6 +1135,11 @@ impl eframe::App for StudioApp {
                 if let Some(overlay) = self.send.poll(&ctx, &mut self.status) {
                     self.canvas.overlay = overlay;
                 }
+                egui::CollapsingHeader::new("Image Effects").id_salt("image-effects").show(ui, |ui| {
+                    self.trace.effects_ui(ui, editor, &mut self.canvas, &mut self.status);
+                });
+                // Undo, redo and the sliders all land here, so the wand follows the image's colours.
+                self.trace.sync_adjustments(&ctx, editor, &mut self.canvas);
                 // The Magic Wand shares this one panel with Auto-Trace; it opens when the wand is picked.
                 let mut trace_header = egui::CollapsingHeader::new("Auto-Trace & Magic Wand").id_salt("auto-trace");
                 if std::mem::take(&mut self.open_trace_panel) {

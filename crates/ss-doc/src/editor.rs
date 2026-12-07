@@ -803,6 +803,8 @@ mod tests {
             rect: [50.0, 0.0, 55.0, 5.0],
             consumed_mask: None,
             crop_rect: None,
+            adjustments: crate::model::ImageAdjustments::default(),
+            adjusted: crate::model::AdjustedCache::default(),
         };
         let pic = ed.add(Object::image("pic", l, img));
         ed.selection.clear();

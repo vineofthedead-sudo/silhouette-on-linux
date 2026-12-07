@@ -290,6 +290,79 @@ pub struct ImageData {
     /// Optional normalized crop rectangle `[u0, v0, u1, v1]` in `[0.0, 1.0]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop_rect: Option<[f64; 4]>,
+    /// Non-destructive colour adjustments. `encoded` is never rewritten, so they are reversible.
+    #[serde(default, skip_serializing_if = "ImageAdjustments::is_identity")]
+    pub adjustments: ImageAdjustments,
+    /// Decoded, adjusted pixels for the current `adjustments`; rebuilt on demand, never saved.
+    #[serde(skip)]
+    pub adjusted: AdjustedCache,
+}
+
+/// Saturation, contrast and brightness of a placed image, each in `-100.0..=100.0` (`0.0` is no
+/// change). Applied by [`ImageData::adjusted_rgba`] on top of the untouched encoded bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageAdjustments {
+    pub saturation: f32,
+    pub contrast: f32,
+    pub brightness: f32,
+}
+
+impl ImageAdjustments {
+    pub fn is_identity(&self) -> bool {
+        ss_geom::adjust::is_identity(self.saturation, self.contrast, self.brightness)
+    }
+
+    /// The same amounts forced into `-100.0..=100.0` (NaN becomes `0.0`).
+    pub fn clamped(self) -> Self {
+        let c = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(-ss_geom::adjust::ADJUST_RANGE, ss_geom::adjust::ADJUST_RANGE) };
+        Self { saturation: c(self.saturation), contrast: c(self.contrast), brightness: c(self.brightness) }
+    }
+
+    /// Adjusts an RGBA8 buffer in place.
+    pub fn apply(&self, rgba: &mut [u8]) {
+        let a = self.clamped();
+        ss_geom::adjust::adjust_rgba(rgba, a.saturation, a.contrast, a.brightness);
+    }
+
+    /// Bit pattern of the three amounts, for cache keys.
+    pub fn key(&self) -> [u32; 3] {
+        let a = self.clamped();
+        [a.saturation.to_bits(), a.contrast.to_bits(), a.brightness.to_bits()]
+    }
+}
+
+struct AdjustedEntry {
+    encoded: SharedBytes,
+    adjustments: ImageAdjustments,
+    rgba: Arc<Vec<u8>>,
+}
+
+/// One-slot cache of an image's adjusted RGBA. Each image owns its slot (clones copy it), and it
+/// is refilled only when `adjustments` or the encoded bytes change. Cache state never takes part
+/// in equality.
+#[derive(Default)]
+pub struct AdjustedCache(std::sync::Mutex<Option<AdjustedEntry>>);
+
+impl Clone for AdjustedCache {
+    fn clone(&self) -> Self {
+        let slot = self.0.lock().ok().and_then(|g| {
+            g.as_ref().map(|e| AdjustedEntry { encoded: e.encoded.clone(), adjustments: e.adjustments, rgba: e.rgba.clone() })
+        });
+        Self(std::sync::Mutex::new(slot))
+    }
+}
+
+impl std::fmt::Debug for AdjustedCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdjustedCache(..)")
+    }
+}
+
+impl PartialEq for AdjustedCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl ImageData {
@@ -304,6 +377,8 @@ impl ImageData {
             rect: [rect.x0, rect.y0, rect.x1, rect.y1],
             consumed_mask: None,
             crop_rect: None,
+            adjustments: ImageAdjustments::default(),
+            adjusted: AdjustedCache::default(),
         })
     }
 
@@ -318,7 +393,32 @@ impl ImageData {
             rect: [rect.x0, rect.y0, rect.x1, rect.y1],
             consumed_mask: None,
             crop_rect: None,
+            adjustments: ImageAdjustments::default(),
+            adjusted: AdjustedCache::default(),
         })
+    }
+
+    /// Full-resolution RGBA of the whole image (before crop and `consumed_mask`) with
+    /// `adjustments` applied. `decode` supplies the original pixels (`width_px × height_px × 4`)
+    /// and runs only on a cache miss, so the canvas, the Magic Wand and the tracer share one
+    /// adjusted buffer. With no adjustments nothing is cached and `decode` runs every time.
+    pub fn adjusted_rgba(&self, decode: impl FnOnce() -> Option<Vec<u8>>) -> Option<Arc<Vec<u8>>> {
+        let adj = self.adjustments.clamped();
+        if !adj.is_identity()
+            && let Ok(slot) = self.adjusted.0.lock()
+            && let Some(e) = slot.as_ref()
+            && e.adjustments == adj
+            && Arc::ptr_eq(&e.encoded.0, &self.encoded.0)
+        {
+            return Some(e.rgba.clone());
+        }
+        let mut rgba = decode()?;
+        adj.apply(&mut rgba);
+        let rgba = Arc::new(rgba);
+        if let Ok(mut slot) = self.adjusted.0.lock() {
+            *slot = (!adj.is_identity()).then(|| AdjustedEntry { encoded: self.encoded.clone(), adjustments: adj, rgba: rgba.clone() });
+        }
+        Some(rgba)
     }
 
     /// Full uncropped placement rectangle in local coordinates (mm).

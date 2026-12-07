@@ -10,7 +10,7 @@ use egui::Ui;
 use ss_doc::{Editor, ExtractOptions, ExtractTarget, ImageData, LayerId, Object, ObjectId, ObjectKind, Rgba};
 use ss_geom::flatten::flatten;
 use ss_geom::trace::{
-    TraceOptions, WandMode, WandOptions, WandSample, apply_consumed_mask_to_rgba, combine_mask, crop_rgba_normalized, exterior_background_mask,
+    DEFAULT_MAX_HOLE_PIXELS, TraceOptions, WandMode, WandOptions, WandSample, apply_consumed_mask_to_rgba, combine_mask, crop_rgba_normalized, exterior_background_mask,
     fill_interior_holes, invert_mask, magic_wand_select, magic_wand_select_color, mask_from_rgba, mask_to_masked_rgba, sample_average_rgb,
     trace_rgba, trace_soft_mask, wand_sample_color,
 };
@@ -48,9 +48,8 @@ fn hex_color(c: [u8; 4]) -> String {
 }
 
 fn decode_image_data(img: &ImageData) -> Option<Raster> {
-    let decoded = image::load_from_memory(&img.encoded).ok()?;
-    let mut full = decoded.to_rgba8();
-    let (fw, fh) = (full.width() as usize, full.height() as usize);
+    let (adjusted, fw, fh) = crate::canvas::adjusted_full_rgba(img)?;
+    let mut full = image::RgbaImage::from_raw(fw as u32, fh as u32, adjusted.as_ref().clone())?;
     if let Some(mask) = &img.consumed_mask {
         apply_consumed_mask_to_rgba(full.as_mut(), fw, fh, mask, img.width_px as usize, img.height_px as usize);
     }
@@ -144,11 +143,8 @@ fn encode_png(rgba: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
 /// Marks the exterior near-white (or transparent) background of `img` at full resolution, treating
 /// pixels that were already extracted as passable. One byte per image pixel, `1` = background.
 fn knockout_mask(img: &ImageData, min_channel: u8) -> Option<Vec<u8>> {
-    let mut rgba = image::load_from_memory(&img.encoded).ok()?.to_rgba8();
-    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-    if (w, h) != (img.width_px as usize, img.height_px as usize) {
-        return None;
-    }
+    let (adjusted, w, h) = crate::canvas::adjusted_full_rgba(img)?;
+    let mut rgba = image::RgbaImage::from_raw(w as u32, h as u32, adjusted.as_ref().clone())?;
     if let Some(mask) = &img.consumed_mask {
         apply_consumed_mask_to_rgba(rgba.as_mut(), w, h, mask, w, h);
     }
@@ -193,6 +189,12 @@ pub struct TracePanel {
     preview_outer: bool,
     source: Option<ObjectId>,
     raster_sig: u64,
+    /// Colour adjustments baked into `raster`. A change reloads the pixels but keeps the wand clicks.
+    raster_adj: [u32; 3],
+    /// The raster changed under a live selection, so the overlay and contours need redrawing.
+    preview_stale: bool,
+    /// Document as it was when a colour slider started moving; becomes one undo step when it settles.
+    adjust_before: Option<ss_doc::Document>,
     raster: Option<Raster>,
     dirty: bool,
     contours: usize,
@@ -205,6 +207,8 @@ pub struct TracePanel {
     dilate_extract: bool,
     /// Fill pinholes and enclosed rings inside each extracted piece so it cuts as solid paper.
     fill_holes: bool,
+    /// Largest enclosed gap (traced-image pixels) that `fill_holes` still closes.
+    max_hole_px: usize,
     /// Set after an extraction so the app can hand the new shape to the Select tool.
     select_requested: bool,
     extract_target: TargetChoice,
@@ -223,6 +227,9 @@ impl Default for TracePanel {
             preview_outer: false,
             source: None,
             raster_sig: 0,
+            raster_adj: [0; 3],
+            preview_stale: false,
+            adjust_before: None,
             raster: None,
             dirty: true,
             contours: 0,
@@ -233,6 +240,7 @@ impl Default for TracePanel {
             eyedropper_armed: false,
             dilate_extract: true,
             fill_holes: true,
+            max_hole_px: DEFAULT_MAX_HOLE_PIXELS,
             select_requested: false,
             extract_target: TargetChoice::NewLayer,
             auto_knockout: false,
@@ -247,6 +255,9 @@ impl TracePanel {
     pub fn reset(&mut self) {
         self.source = None;
         self.raster_sig = 0;
+        self.raster_adj = [0; 3];
+        self.preview_stale = false;
+        self.adjust_before = None;
         self.raster = None;
         self.dirty = true;
         self.contours = 0;
@@ -296,24 +307,60 @@ impl TracePanel {
     }
 
     fn ensure_raster(&mut self, editor: &Editor, id: ObjectId) -> bool {
-        let sig = match editor.doc.find(id) {
+        let (sig, adj) = match editor.doc.find(id) {
             Some(o) => match &o.kind {
-                ObjectKind::Image(img) => image_state_sig(o, img),
+                ObjectKind::Image(img) => (image_state_sig(o, img), img.adjustments.key()),
                 _ => return false,
             },
             None => return false,
         };
-        if self.source != Some(id) || self.raster_sig != sig {
+        let moved = self.source != Some(id) || self.raster_sig != sig;
+        if moved || self.raster_adj != adj {
             self.source = Some(id);
             self.raster_sig = sig;
+            self.raster_adj = adj;
             self.raster = match editor.doc.find(id).map(|o| &o.kind) {
                 Some(ObjectKind::Image(img)) => decode_image_data(img),
                 _ => None,
             };
-            self.clear_wand_selection();
+            if moved {
+                self.clear_wand_selection();
+            } else {
+                // Only the colours changed: the same clicks now select against the new pixels.
+                if !self.wand_seeds.is_empty() {
+                    self.recompute_wand_mask();
+                }
+                self.preview_stale = true;
+            }
             self.dirty = true;
         }
         self.raster.is_some()
+    }
+
+    /// Redraws the wand overlay or trace preview after the raster was reloaded under them.
+    fn refresh_stale_preview(&mut self, ctx: &egui::Context, editor: &Editor, canvas: &mut Canvas) {
+        if !std::mem::take(&mut self.preview_stale) {
+            return;
+        }
+        if self.wand_mask.is_some() {
+            self.update_wand_preview(ctx, editor, canvas);
+        } else if self.live_preview && !canvas.trace_preview.is_empty() {
+            self.dirty = false;
+            self.update_preview(editor, canvas);
+        }
+    }
+
+    /// Called every frame: when the colours of the traced image changed (slider, undo, redo), reload
+    /// its pixels and refresh the wand selection even if the Auto-Trace panel is collapsed.
+    pub fn sync_adjustments(&mut self, ctx: &egui::Context, editor: &Editor, canvas: &mut Canvas) {
+        let Some(id) = self.source else { return };
+        let changed = matches!(
+            editor.doc.find(id).map(|o| &o.kind),
+            Some(ObjectKind::Image(img)) if img.adjustments.key() != self.raster_adj
+        );
+        if changed && self.ensure_raster(editor, id) {
+            self.refresh_stale_preview(ctx, editor, canvas);
+        }
     }
 
     /// Knocks the exterior white background out of image `id`. Returns whether pixels changed.
@@ -496,7 +543,7 @@ impl TracePanel {
         } else {
             mask_from_rgba(&r.rgba, w, h, self.opts.threshold, self.opts.invert)
         };
-        let keep = fill_interior_holes(&base_mask, w, h);
+        let keep = fill_interior_holes(&base_mask, w, h, usize::MAX);
         let paths = if use_wand {
             self.trace_wand(true)
         } else {
@@ -560,7 +607,7 @@ impl TracePanel {
         };
         let fill = self.fill_holes && !outer_base;
         let (punch_mask, paths) = if fill {
-            let mut solid = fill_interior_holes(&mask, w, h);
+            let mut solid = fill_interior_holes(&mask, w, h, self.max_hole_px);
             // Pixels already extracted stay open, so a ring never covers a piece cut earlier.
             for (slot, &c) in solid.iter_mut().zip(&r.consumed) {
                 if c {
@@ -608,26 +655,9 @@ impl TracePanel {
         }
     }
 
-    fn image_utility_ui(&mut self, ui: &mut Ui, editor: &mut Editor, id: ObjectId, canvas: &mut Canvas, status: &mut String) {
-        let (has_crop, has_consumed) = match editor.doc.find(id).map(|o| &o.kind) {
-            Some(ObjectKind::Image(img)) => (img.crop_rect.is_some(), img.consumed_mask.is_some()),
-            _ => (false, false),
-        };
-        let cropping = canvas.crop_image == Some(id);
+    fn image_utility_ui(&mut self, ui: &mut Ui, editor: &mut Editor, id: ObjectId, status: &mut String) {
+        let has_consumed = matches!(editor.doc.find(id).map(|o| &o.kind), Some(ObjectKind::Image(img)) if img.consumed_mask.is_some());
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(cropping, if cropping { "Done Cropping" } else { "Crop Image" }).clicked() {
-                canvas.crop_image = if cropping { None } else { Some(id) };
-                if canvas.crop_image.is_some() {
-                    *status = "Drag the amber handles to crop image borders (Enter/Esc to finish)".into();
-                }
-            }
-            if has_crop && ui.button("Reset Crop").clicked() {
-                if let Err(e) = editor.set_image_crop(id, None) {
-                    *status = format!("Reset Crop: {e}");
-                } else {
-                    *status = "Image crop reset".into();
-                }
-            }
             if has_consumed && ui.button("Reset Extracted Mask").clicked() {
                 if let Err(e) = editor.reset_image_consumed_mask(id) {
                     *status = format!("Reset Extracted Mask: {e}");
@@ -649,6 +679,109 @@ impl TracePanel {
             ui.checkbox(&mut self.auto_knockout, "Auto").on_hover_text("Knock out the outer white background as soon as an image is picked");
         });
         ui.add(egui::Slider::new(&mut self.knockout_tolerance, 0..=80).text("White tolerance"));
+    }
+
+    /// The Image Effects panel: interactive crop and non-destructive colour adjustments of the
+    /// selected image. The original pixels, the extracted mask and the vector layers are never touched.
+    pub fn effects_ui(&mut self, ui: &mut Ui, editor: &mut Editor, canvas: &mut Canvas, status: &mut String) {
+        let Some(id) = canvas.crop_image.or_else(|| Self::target(editor)) else {
+            ui.weak("Select a placed image to crop it or adjust its colours.");
+            return;
+        };
+        let Some((has_crop, mut adj, size_px)) = (match editor.doc.find(id).map(|o| &o.kind) {
+            Some(ObjectKind::Image(img)) => Some((img.crop_rect.is_some(), img.adjustments, (f64::from(img.width_px), f64::from(img.height_px)))),
+            _ => None,
+        }) else {
+            ui.weak("Select a placed image to crop it or adjust its colours.");
+            return;
+        };
+        let cropping = canvas.crop_image == Some(id);
+
+        ui.label("Crop");
+        ui.horizontal_wrapped(|ui| {
+            if cropping {
+                if ui.button("Apply Crop").on_hover_text("Keep the rectangle (Enter). One undo step.").clicked() {
+                    *status = match canvas.apply_crop(editor) {
+                        Ok(true) => "Image crop applied".into(),
+                        Ok(false) => "Crop unchanged".into(),
+                        Err(e) => format!("Crop Image: {e}"),
+                    };
+                }
+                if ui.button("Cancel").on_hover_text("Discard the rectangle (Esc)").clicked() {
+                    canvas.cancel_crop();
+                    *status = "Crop cancelled".into();
+                }
+            } else if ui
+                .button("Crop Image")
+                .on_hover_text("Drag a rectangle on the image, then adjust its corners and edges")
+                .clicked()
+            {
+                canvas.begin_crop(editor, id);
+                *status = "Drag on the image to draw a crop rectangle; drag the amber handles to adjust. Enter applies, Esc cancels".into();
+            }
+            if ui.add_enabled(has_crop, egui::Button::new("Reset Crop")).on_hover_text("Show the whole image again").clicked() {
+                match editor.set_image_crop(id, None) {
+                    Ok(()) => *status = "Image crop reset".into(),
+                    Err(e) => *status = format!("Reset Crop: {e}"),
+                }
+                if cropping {
+                    canvas.begin_crop(editor, id);
+                }
+            }
+        });
+        if let Some([u0, v0, u1, v1]) = canvas.pending_crop() {
+            ui.weak(format!(
+                "Crop {} × {} px. Drag on the image for a new rectangle, or drag a corner or edge handle. Enter applies, Esc cancels.",
+                ((u1 - u0) * size_px.0).round(),
+                ((v1 - v0) * size_px.1).round()
+            ));
+        }
+
+        ui.separator();
+        ui.label("Colour");
+        let range = -ss_geom::adjust::ADJUST_RANGE..=ss_geom::adjust::ADJUST_RANGE;
+        let responses = [
+            ui.add(egui::Slider::new(&mut adj.saturation, range.clone()).text("Saturation")),
+            ui.add(egui::Slider::new(&mut adj.contrast, range.clone()).text("Contrast")),
+            ui.add(egui::Slider::new(&mut adj.brightness, range).text("Brightness")),
+        ];
+        if responses.iter().any(egui::Response::changed) {
+            if self.adjust_before.is_none() {
+                self.adjust_before = Some(editor.doc.clone());
+            }
+            editor.set_image_adjustments_live(id, adj);
+        }
+        let pointer_down = ui.input(|i| i.pointer.any_down());
+        let settled = responses.iter().any(|r| r.drag_stopped() || r.lost_focus())
+            || (!pointer_down && !responses.iter().any(|r| r.dragged() || r.has_focus()));
+        if settled && let Some(before) = self.adjust_before.take() {
+            let was = match before.find(id).map(|o| &o.kind) {
+                Some(ObjectKind::Image(img)) => img.adjustments,
+                _ => adj,
+            };
+            if was != adj.clamped() {
+                editor.commit_edit("Image Adjustments", before);
+            }
+        }
+        let identity = adj.is_identity();
+        if ui
+            .add_enabled(!identity, egui::Button::new("Reset Adjustments"))
+            .on_hover_text("Back to the original colours")
+            .clicked()
+        {
+            if let Some(before) = self.adjust_before.take() {
+                editor.commit_edit("Image Adjustments", before);
+            }
+            match editor.reset_image_adjustments(id) {
+                Ok(()) => *status = "Image adjustments reset".into(),
+                Err(e) => *status = format!("Reset Adjustments: {e}"),
+            }
+        }
+        ui.weak("Colours change what the canvas, Magic Wand and tracer see. The original image data is untouched.");
+
+        if self.source == Some(id) && self.ensure_raster(editor, id) {
+            self.refresh_stale_preview(ui.ctx(), editor, canvas);
+        }
     }
 
     /// Tool Options for the Magic Wand: only how a click selects. Everything shared with Auto-Trace
@@ -746,7 +879,8 @@ impl TracePanel {
             ui.weak("This image could not be read for tracing.");
             return;
         }
-        self.image_utility_ui(ui, editor, id, canvas, status);
+        self.refresh_stale_preview(ui.ctx(), editor, canvas);
+        self.image_utility_ui(ui, editor, id, status);
         ui.separator();
 
         let use_wand = self.wand_mask.is_some();
@@ -799,8 +933,15 @@ impl TracePanel {
             }
         });
         ui.checkbox(&mut self.dilate_extract, "Dilate mask (1 px) on Extract");
-        ui.checkbox(&mut self.fill_holes, "Fill interior holes")
-            .on_hover_text("Make each extracted piece solid: pinholes and enclosed rings (eyes, centres) are filled. Uncheck to keep them as cut-outs.");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.fill_holes, "Fill interior holes")
+                .on_hover_text("Close pinholes inside each extracted piece. Holes larger than Max hole stay as cut-outs. Uncheck to keep every hole.");
+            ui.add_enabled(
+                self.fill_holes,
+                egui::DragValue::new(&mut self.max_hole_px).range(0..=100_000).speed(2.0).prefix("Max hole (px) ").suffix(" px"),
+            )
+            .on_hover_text("Largest enclosed gap, in traced-image pixels, that is still filled. Bigger regions such as eyes, mouths or an outline ring stay hollow.");
+        });
         let shift = ui.input(|i| i.modifiers.shift);
         let can_extract = !use_wand || self.wand_mask.is_some();
         ui.add_enabled_ui(can_extract, |ui| {
@@ -852,7 +993,7 @@ impl TracePanel {
 mod tests {
     use super::*;
     use crate::canvas::decode_image;
-    use ss_doc::{Document, Object};
+    use ss_doc::{Document, ImageAdjustments, Object};
     use ss_geom::{Point, Shape};
 
     const RED: [u8; 4] = [210, 30, 30, 255];
@@ -1083,6 +1224,23 @@ mod tests {
     }
 
     #[test]
+    fn max_hole_limit_keeps_large_holes_hollow_while_filling_small_ones() {
+        let ctx = egui::Context::default();
+        // The red square's enclosed white core is 4 px: filled at limit 4, kept hollow at limit 3.
+        for (limit, subpaths, core_alpha) in [(4, 1, 0), (3, 2, 255)] {
+            let (mut ed, id) = catalog();
+            let layer = ed.doc.default_layer();
+            let mut canvas = Canvas::default();
+            let mut panel = TracePanel { max_hole_px: limit, dilate_extract: false, opts: TraceOptions { min_area_px: 0.0, ..TraceOptions::default() }, ..TracePanel::default() };
+            let mut status = String::new();
+            panel.handle_wand_click(&ctx, Point::new(5.0, 5.0), false, false, &mut ed, &mut canvas, &mut status);
+            panel.commit_extract(&mut ed, layer, &mut canvas, false, false, &mut status);
+            assert!(status.starts_with("Extracted"), "{status}");
+            assert_eq!(subpath_count(&ed, "Red"), subpaths, "max hole = {limit}");
+            assert_eq!(alpha_at(&ed, id, 6, 6), core_alpha, "max hole = {limit}");
+        }
+    }
+    #[test]
     fn outer_base_leaves_the_source_image_whole() {
         let (mut ed, id) = catalog();
         let layer = ed.doc.default_layer();
@@ -1111,5 +1269,100 @@ mod tests {
         ed.doc.find_mut(id).unwrap().transform = ss_geom::Affine::translate((10.0, 0.0));
         assert!(panel.prepare(&mut ed, id));
         assert!(panel.dirty, "a moved image must redraw the pink preview");
+    }
+
+    fn consumed_count(panel: &TracePanel) -> usize {
+        panel.raster.as_ref().map_or(0, |r| r.consumed.iter().filter(|&&c| c).count())
+    }
+
+    #[test]
+    fn colour_adjustments_reload_the_raster_and_keep_the_wand_clicks() {
+        let (mut ed, id) = catalog();
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::default();
+        let mut panel = TracePanel::default();
+        let mut status = String::new();
+        panel.handle_wand_click(&ctx, Point::new(5.0, 5.0), false, false, &mut ed, &mut canvas, &mut status);
+        let red_only = wand_count(&panel);
+        let original_len = match ed.doc.find(id).map(|o| &o.kind) {
+            Some(ObjectKind::Image(img)) => img.encoded.len(),
+            _ => panic!("image"),
+        };
+        assert_eq!(red_only, 32, "the red ring without its white core: {status}");
+        assert_eq!(panel.raster.as_ref().unwrap().rgba[(5 * 24 + 5) * 4..][..4], RED);
+
+        // Contrast -100 flattens every colour to one grey, so the same click now fills the page.
+        ed.set_image_adjustments(id, ImageAdjustments { contrast: -100.0, ..ImageAdjustments::default() }).unwrap();
+        panel.sync_adjustments(&ctx, &ed, &mut canvas);
+        assert_eq!(panel.wand_seeds.len(), 1, "the click is kept, not cleared");
+        assert_eq!(wand_count(&panel), 24 * 24);
+        assert!(panel.has_wand_selection());
+        let r = panel.raster.as_ref().unwrap();
+        assert_eq!(r.rgba[(5 * 24 + 5) * 4..][..4], r.rgba[..4], "the tracer sees the adjusted pixels");
+        let Some(ObjectKind::Image(img)) = ed.doc.find(id).map(|o| &o.kind) else { panic!("image") };
+        let shown = decode_image(img).unwrap();
+        assert_eq!(shown.pixels[5 * 24 + 5], shown.pixels[0], "so does the canvas texture");
+        assert_eq!(img.encoded.len(), original_len, "the stored image data is never rewritten");
+
+        // Undo brings the original colours and the original selection straight back.
+        ed.undo();
+        panel.sync_adjustments(&ctx, &ed, &mut canvas);
+        assert_eq!(wand_count(&panel), red_only);
+        assert_eq!(panel.raster.as_ref().unwrap().rgba[(5 * 24 + 5) * 4..][..4], RED);
+        ed.redo();
+        panel.sync_adjustments(&ctx, &ed, &mut canvas);
+        assert_eq!(wand_count(&panel), 24 * 24);
+
+        // Moving the image is not a colour change: that still starts a fresh selection.
+        ed.doc.find_mut(id).unwrap().transform = ss_geom::Affine::translate((10.0, 0.0));
+        assert!(panel.prepare(&mut ed, id));
+        assert!(panel.wand_seeds.is_empty());
+    }
+
+    #[test]
+    fn adjustments_crop_and_extraction_stay_aligned_through_undo_redo() {
+        let (mut ed, id) = catalog();
+        let layer = ed.doc.default_layer();
+        let ctx = egui::Context::default();
+        let mut canvas = Canvas::default();
+        let mut panel = TracePanel { dilate_extract: false, ..TracePanel::default() };
+        let mut status = String::new();
+        let adj = ImageAdjustments { saturation: -30.0, contrast: 10.0, brightness: 0.0 };
+        ed.set_image_adjustments(id, adj).unwrap();
+        ed.set_image_crop(id, Some([0.0, 0.0, 0.5, 0.5])).unwrap();
+        assert!(panel.prepare(&mut ed, id));
+        assert_eq!((panel.raster.as_ref().unwrap().width, panel.raster.as_ref().unwrap().height), (12, 12), "the crop shapes the raster");
+
+        panel.handle_wand_click(&ctx, Point::new(5.0, 5.0), false, false, &mut ed, &mut canvas, &mut status);
+        assert!(panel.has_wand_selection(), "{status}");
+        panel.commit_extract(&mut ed, layer, &mut canvas, false, false, &mut status);
+        assert!(status.starts_with("Extracted"), "{status}");
+        assert!(panel.prepare(&mut ed, id));
+        let extracted = consumed_count(&panel);
+        assert!(extracted >= 32, "the red ring is punched out of the cropped raster ({extracted})");
+        let r = panel.raster.as_ref().unwrap();
+        assert!(r.consumed.iter().zip(r.rgba.chunks(4)).all(|(&c, px)| !c || px[3] == 0), "consumed pixels are transparent");
+        let Some(ObjectKind::Image(img)) = ed.doc.find(id).map(|o| &o.kind) else { panic!("image") };
+        assert_eq!((img.adjustments, img.crop_rect), (adj, Some([0.0, 0.0, 0.5, 0.5])));
+        assert_eq!(img.consumed_mask.as_ref().map(Vec::len), Some(24 * 24));
+        assert_eq!(alpha_at(&ed, id, 5, 5), 0, "the canvas texture punches the same pixels");
+
+        // Changing the colours later leaves the extracted pixels exactly where they were.
+        ed.set_image_adjustments(id, ImageAdjustments { saturation: 50.0, ..adj }).unwrap();
+        assert!(panel.prepare(&mut ed, id));
+        assert_eq!(consumed_count(&panel), extracted);
+
+        ed.undo();
+        ed.undo();
+        assert!(panel.prepare(&mut ed, id));
+        assert_eq!(consumed_count(&panel), 0, "undoing the extraction restores its pixels");
+        let Some(ObjectKind::Image(img)) = ed.doc.find(id).map(|o| &o.kind) else { panic!("image") };
+        assert_eq!((img.adjustments, img.crop_rect), (adj, Some([0.0, 0.0, 0.5, 0.5])));
+        assert_eq!(alpha_at(&ed, id, 5, 5), 255);
+
+        ed.redo();
+        ed.redo();
+        assert!(panel.prepare(&mut ed, id));
+        assert_eq!(consumed_count(&panel), extracted, "redo brings the same pixels back");
     }
 }

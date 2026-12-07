@@ -4,6 +4,7 @@
 //! `kurbo::BezPath`. Booleans and offsets follow the original application's pipeline: flatten to
 //! polygons, run the polygon operation, then optionally refit cubic Beziers.
 
+pub mod adjust;
 pub mod boolean;
 pub mod fit;
 pub mod flatten;

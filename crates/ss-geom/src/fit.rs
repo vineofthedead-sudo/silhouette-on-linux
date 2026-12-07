@@ -152,8 +152,9 @@ fn fit_cubic(pts: &[Point], t1: Vec2, t2: Vec2, err: f64, out: &mut Vec<CubicBez
         return;
     }
     let mut u = chord_params(pts);
+    let hull = points_bounds(pts).inflate(err + 0.1, err + 0.1);
     let mut bez = generate(pts, &u, t1, t2);
-    let (mut max_err, mut split) = max_error(pts, &bez, &u);
+    let (mut max_err, mut split) = max_error_within(pts, &bez, &u, hull);
     if max_err < err {
         out.push(bez);
         return;
@@ -162,7 +163,7 @@ fn fit_cubic(pts: &[Point], t1: Vec2, t2: Vec2, err: f64, out: &mut Vec<CubicBez
         for _ in 0..8 {
             u = reparameterize(pts, &u, &bez);
             bez = generate(pts, &u, t1, t2);
-            (max_err, split) = max_error(pts, &bez, &u);
+            (max_err, split) = max_error_within(pts, &bez, &u, hull);
             if max_err < err {
                 out.push(bez);
                 return;
@@ -223,11 +224,25 @@ fn generate(pts: &[Point], u: &[f64], t1: Vec2, t2: Vec2) -> CubicBez {
     } else {
         (seg / 3.0, seg / 3.0)
     };
-    if a_l < eps || a_r < eps || a_l > seg * 2.0 || a_r > seg * 2.0 {
+    // Handles longer than the chord swing the curve outside its points and read as stray spikes.
+    if a_l < eps || a_r < eps || a_l > seg || a_r > seg {
         a_l = seg / 3.0;
         a_r = seg / 3.0;
     }
     CubicBez::new(first, first + t1 * a_l, last + t2 * a_r, last)
+}
+
+fn points_bounds(pts: &[Point]) -> kurbo::Rect {
+    pts.iter().fold(kurbo::Rect::from_points(pts[0], pts[0]), |r, p| r.union_pt(*p))
+}
+
+/// [`max_error`], but a curve that bulges outside `hull` (the fitted points' box plus the error
+/// budget) counts as infinitely wrong, so it is split instead of drawing a spike beyond its points.
+fn max_error_within(pts: &[Point], bez: &CubicBez, u: &[f64], hull: kurbo::Rect) -> (f64, usize) {
+    use kurbo::ParamCurveExtrema;
+    let (e, split) = max_error(pts, bez, u);
+    let b = bez.bounding_box();
+    if b.x0 < hull.x0 || b.y0 < hull.y0 || b.x1 > hull.x1 || b.y1 > hull.y1 { (f64::INFINITY, split) } else { (e, split) }
 }
 
 fn max_error(pts: &[Point], bez: &CubicBez, u: &[f64]) -> (f64, usize) {
