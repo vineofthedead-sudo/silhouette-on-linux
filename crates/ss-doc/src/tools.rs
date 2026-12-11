@@ -57,7 +57,7 @@ impl Tool {
 
 use ss_geom::Point;
 
-/// The pointer transition recorded for the active tool. Coordinates are document millimetres.
+/// The pointer transition recorded for the active tool. Coordinates are document millimeters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolEventKind {
     Press,

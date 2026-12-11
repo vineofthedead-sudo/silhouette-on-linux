@@ -50,8 +50,8 @@ fn from_oklab([l, a, b]: [f32; 3]) -> [f32; 3] {
 }
 
 /// Adjusts an RGBA8 buffer in place. Each amount is in `-100.0..=100.0` (values outside are
-/// clamped): saturation `-100` is greyscale and `+100` doubles chroma, contrast scales distance
-/// from mid-grey by `1 + contrast/100`, and brightness `±100` shifts channels by half the range.
+/// clamped): saturation `-100` is grayscale and `+100` doubles chroma, contrast scales distance
+/// from mid-gray by `1 + contrast/100`, and brightness `±100` shifts channels by half the range.
 pub fn adjust_rgba(rgba: &mut [u8], saturation: f32, contrast: f32, brightness: f32) {
     let sat = saturation.clamp(-ADJUST_RANGE, ADJUST_RANGE);
     let con = contrast.clamp(-ADJUST_RANGE, ADJUST_RANGE);
@@ -113,7 +113,7 @@ mod tests {
         let mut px = SAMPLE;
         adjust_rgba(&mut px, -100.0, 0.0, 0.0);
         for (out, src) in px.chunks(4).zip(SAMPLE.chunks(4)) {
-            assert!(out[0].abs_diff(out[1]) <= 1 && out[1].abs_diff(out[2]) <= 1, "{out:?} is not grey");
+            assert!(out[0].abs_diff(out[1]) <= 1 && out[1].abs_diff(out[2]) <= 1, "{out:?} is not gray");
             assert_eq!(out[3], src[3], "alpha is untouched");
             assert!((lum(out) - lum(src)).abs() < 0.05, "lightness is kept: {out:?} vs {src:?}");
         }
@@ -135,11 +135,11 @@ mod tests {
     fn contrast_and_brightness_are_linear_and_clamped() {
         let mut mid = [64u8, 128, 192, 255];
         adjust_rgba(&mut mid, 0.0, 100.0, 0.0);
-        assert!(mid[1].abs_diff(128) <= 1, "mid grey stays");
-        assert!(mid[0] < 64 && mid[2] > 192, "contrast spreads away from grey: {mid:?}");
+        assert!(mid[1].abs_diff(128) <= 1, "mid gray stays");
+        assert!(mid[0] < 64 && mid[2] > 192, "contrast spreads away from gray: {mid:?}");
         let mut flat = [100u8, 100, 100, 255];
         adjust_rgba(&mut flat, 0.0, -100.0, 0.0);
-        assert!(flat[0].abs_diff(128) <= 1, "contrast -100 flattens to grey: {flat:?}");
+        assert!(flat[0].abs_diff(128) <= 1, "contrast -100 flattens to gray: {flat:?}");
         let mut bright = [100u8, 100, 100, 7];
         adjust_rgba(&mut bright, 0.0, 0.0, 100.0);
         assert_eq!(bright, [228, 228, 228, 7]);

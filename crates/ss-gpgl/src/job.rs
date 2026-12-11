@@ -595,7 +595,7 @@ fn emit_footer(w: &mut Writer, s: &JobSettings) {
     }
 }
 
-/// Encodes `paths` (page millimetres, y down, origin at the media's top-left corner).
+/// Encodes `paths` (page millimeters, y down, origin at the media's top-left corner).
 ///
 /// With [`JobSettings::registration`], geometry must lie inside the marks (the off-media policy
 /// applies to the mark area) and is written relative to the top-left mark.
@@ -661,7 +661,7 @@ pub fn cut_edge_paths(paths: &[BezPath]) -> Vec<BezPath> {
     if outer.is_empty() { Vec::new() } else { vec![ss_geom::boolean::polygons_to_path(&outer, None)] }
 }
 
-/// Outlines of the visible objects whose cut action is in `actions`, in page millimetres.
+/// Outlines of the visible objects whose cut action is in `actions`, in page millimeters.
 /// `CutEdge` objects contribute only the outer boundary of their welded outline. Images and the
 /// background never produce cut paths.
 pub fn document_paths(doc: &Document, actions: &[CutAction]) -> Vec<BezPath> {

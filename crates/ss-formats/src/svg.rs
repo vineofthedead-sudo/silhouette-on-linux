@@ -160,7 +160,7 @@ pub fn fmt_num(v: f64) -> String {
     s
 }
 
-/// SVG path data in millimetres.
+/// SVG path data in millimeters.
 pub fn path_data(p: &BezPath) -> String {
     let mut d = String::new();
     let f = |q: Point| format!("{} {}", fmt_num(q.x), fmt_num(q.y));
@@ -179,8 +179,8 @@ pub fn path_data(p: &BezPath) -> String {
     d
 }
 
-/// Every visible path or text outline under `o`, in page millimetres, with the object that owns
-/// its fill and stroke (a group's children keep their own paper colours).
+/// Every visible path or text outline under `o`, in page millimeters, with the object that owns
+/// its fill and stroke (a group's children keep their own paper colors).
 fn styled_paths<'a>(o: &'a Object, parent: Affine, out: &mut Vec<(&'a Object, BezPath)>) {
     let m = parent * o.transform;
     match &o.kind {
@@ -259,7 +259,7 @@ fn pattern_defs(doc: &Document, s: &mut String) -> std::collections::HashMap<ss_
                 None => Affine::scale_non_uniform(p.tile_width_mm / w, p.tile_height_mm / h),
             };
         let id = format!("ss-pattern-{n}");
-        // Pattern matrices map thousands of pixels onto millimetres; keep enough digits.
+        // Pattern matrices map thousands of pixels onto millimeters; keep enough digits.
         let c = m.as_coeffs().map(|v| format!("{v:.9}").trim_end_matches('0').trim_end_matches('.').to_string());
         let _ = writeln!(
             s,
@@ -301,7 +301,7 @@ fn gradient_defs(doc: &Document, s: &mut String) -> std::collections::HashMap<ss
     ids
 }
 
-/// Exports visible objects as an SVG sized to the page, in millimetres. Images (and the
+/// Exports visible objects as an SVG sized to the page, in millimeters. Images (and the
 /// background) are embedded as `<image>`; registration marks, when enabled, are drawn as filled
 /// black shapes so the sheet can be printed elsewhere.
 pub fn export(doc: &Document) -> String {
@@ -493,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn grouped_pieces_keep_their_own_paper_colours() {
+    fn grouped_pieces_keep_their_own_paper_colors() {
         use ss_doc::Style;
 
         let mut doc = Document::default();

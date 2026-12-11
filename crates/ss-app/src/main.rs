@@ -2,8 +2,11 @@
 
 mod app;
 mod canvas;
-mod panels;
+mod icons;
 mod mock_send;
+mod panels;
+mod quick_bar;
+mod shell;
 mod trace_panel;
 mod workspace;
 // Retain the legacy sender for later hardware work; the V5 dock is mock-only.

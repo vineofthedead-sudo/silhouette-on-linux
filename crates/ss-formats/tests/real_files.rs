@@ -405,7 +405,7 @@ fn preview_matches_shape_bounds() {
 }
 
 /// Clean-room fidelity check: verifies that rendered `.studio3` documents match their embedded
-/// preview thumbnail in bounding coverage and colour presence across stock & fixture files.
+/// preview thumbnail in bounding coverage and color presence across stock & fixture files.
 #[test]
 fn preview_color_and_coverage_fidelity() {
     let mut dirs = Vec::new();
@@ -647,7 +647,7 @@ fn svg_defs(svg: &str) -> std::collections::HashMap<(i64, i64), SvgDef> {
 }
 
 /// Every shape of JAPAN is compared with the matching path of Silhouette Studio's own SVG export:
-/// fill and stroke colours, stroke width, and the exact pattern tile placement.
+/// fill and stroke colors, stroke width, and the exact pattern tile placement.
 #[test]
 fn japan_shapes_match_silhouette_svg_export() {
     use ss_doc::ObjectKind;
@@ -713,7 +713,7 @@ fn japan_shapes_match_silhouette_svg_export() {
             assert!(!matches!(o.kind, ObjectKind::Image(_)), "pictures are clipped pattern fills");
             let fill = o.style.fill.map(|c| c.to_hex().to_uppercase()).unwrap_or_else(|| "none".into());
             if def.attrs["fill"].starts_with("url(#ss_lineargradient") {
-                // Gradients are not modelled yet; one of their colours is used as a solid fill.
+                // Gradients are not modelled yet; one of their colors is used as a solid fill.
                 gradients += 1;
                 if o.style.fill.is_none() {
                     err("gradient without a fallback fill".into());

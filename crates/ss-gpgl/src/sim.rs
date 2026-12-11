@@ -17,7 +17,7 @@ pub struct SimRegistration {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Simulation {
-    /// Tool-down polylines in millimetres (x across, y down).
+    /// Tool-down polylines in millimeters (x across, y down).
     pub strokes: Vec<Vec<Point>>,
     /// Tool-up travel distance in mm.
     pub travel_mm: f64,

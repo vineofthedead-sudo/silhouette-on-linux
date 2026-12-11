@@ -152,10 +152,10 @@ mod tests {
         }
         let lines = flatten(&ring, 0.01);
         assert_eq!(lines.len(), 2);
-        let centre = Point::new(50.0, 50.0);
+        let center = Point::new(50.0, 50.0);
         for (l, r) in lines.iter().zip([20.0, 8.0]) {
             assert!(l.closed);
-            assert!(l.points.iter().all(|p| (p.distance(centre) - r).abs() < 0.05), "a point left its own ring");
+            assert!(l.points.iter().all(|p| (p.distance(center) - r).abs() < 0.05), "a point left its own ring");
         }
 
         // A drawing command right after ClosePath starts a new subpath at the old start, so the

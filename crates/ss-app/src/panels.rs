@@ -46,7 +46,7 @@ pub const CUT_ACTIONS: [(CutAction, &str); 5] = [
 
 /// Number fields that hold an edited value until the edit is finished, so a drag or typed
 /// value becomes one undo step instead of one per frame.
-struct Draft<const N: usize> {
+pub(crate) struct Draft<const N: usize> {
     id: egui::Id,
     values: [f64; N],
     active: bool,
@@ -54,20 +54,20 @@ struct Draft<const N: usize> {
 }
 
 impl<const N: usize> Draft<N> {
-    fn new(ui: &Ui, salt: &str, current: [f64; N]) -> Self {
+    pub(crate) fn new(ui: &Ui, salt: &str, current: [f64; N]) -> Self {
         let id = ui.scope_id().with(salt);
         let values = ui.data(|d| d.get_temp::<[f64; N]>(id)).unwrap_or(current);
         Self { id, values, active: false, commit: false }
     }
 
-    fn field(&mut self, ui: &mut Ui, i: usize, speed: f64, suffix: &str, decimals: usize) {
+    pub(crate) fn field(&mut self, ui: &mut Ui, i: usize, speed: f64, suffix: &str, decimals: usize) {
         let r = ui.add(DragValue::new(&mut self.values[i]).speed(speed).suffix(suffix).fixed_decimals(decimals));
         self.active |= r.dragged() || r.has_focus();
         self.commit |= r.drag_stopped() || r.lost_focus();
     }
 
     /// Returns the values to commit, if an edit just finished.
-    fn finish(self, ui: &Ui) -> Option<[f64; N]> {
+    pub(crate) fn finish(self, ui: &Ui) -> Option<[f64; N]> {
         if self.active && !self.commit {
             ui.data_mut(|d| d.insert_temp(self.id, self.values));
         } else {
@@ -77,7 +77,7 @@ impl<const N: usize> Draft<N> {
     }
 }
 
-fn swatches(ui: &mut Ui, current: Option<Rgba>) -> Option<Rgba> {
+pub(crate) fn swatches(ui: &mut Ui, current: Option<Rgba>) -> Option<Rgba> {
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
@@ -95,9 +95,28 @@ fn swatches(ui: &mut Ui, current: Option<Rgba>) -> Option<Rgba> {
     picked
 }
 
-fn report<T>(status: &mut String, r: Result<T, ss_doc::EditError>) {
+pub(crate) fn report<T>(status: &mut String, r: Result<T, ss_doc::EditError>) {
     if let Err(e) = r {
         *status = e.to_string();
+    }
+}
+
+/// Resizes the selection (bounding box `b`, page mm) to `w` × `h` about its top-left corner. With
+/// `lock`, the side that did not change follows it so the proportions hold.
+pub(crate) fn resize_selection(editor: &mut Editor, b: Rect, mut w: f64, mut h: f64, lock: bool, status: &mut String) {
+    if lock && b.width() > 1e-9 && b.height() > 1e-9 {
+        if (w - b.width()).abs() > 1e-9 {
+            h = w * b.height() / b.width();
+        } else if (h - b.height()).abs() > 1e-9 {
+            w = h * b.width() / b.height();
+        }
+    }
+    let scale = |new: f64, old: f64| if old > 1e-9 && new > 1e-9 { new / old } else { 1.0 };
+    let m = Affine::translate(Vec2::new(b.x0, b.y0))
+        * Affine::scale_non_uniform(scale(w, b.width()), scale(h, b.height()))
+        * Affine::translate(Vec2::new(-b.x0, -b.y0));
+    if m != Affine::IDENTITY {
+        report(status, editor.transform_selected("Resize", m));
     }
 }
 
@@ -244,7 +263,7 @@ pub fn properties(ui: &mut Ui, editor: &mut Editor, bounds: Option<Rect>, unit: 
         });
     });
     ui.add_space(4.0);
-    ui.label("Line colour");
+    ui.label("Line color");
     if let Some(c) = swatches(ui, stroke) {
         report(status, editor.set_style(|s| s.stroke = c));
     }
@@ -417,12 +436,15 @@ pub fn page(ui: &mut Ui, editor: &mut Editor, settings: &mut Settings, mat: &mut
     let mut new_page: Option<(&str, Page)> = None;
 
     ui.label("Cutting Mat");
-    egui::ComboBox::from_id_salt("cutting-mat").selected_text(mat.label()).show_ui(ui, |ui| {
-        for m in CuttingMat::ALL {
-            ui.selectable_value(mat, m, m.label());
-        }
-    });
-    ui.weak("Mat display is session-only; media size is independent.");
+    egui::ComboBox::from_id_salt("cutting-mat")
+        .selected_text(mat.label())
+        .show_ui(ui, |ui| {
+            for m in CuttingMat::ALL {
+                ui.selectable_value(mat, m, m.label());
+            }
+        })
+        .response
+        .on_hover_text("Mat display is session-only; media size is independent.");
     ui.heading("Media");
     let label = MEDIA_PRESETS.iter().find(|(k, _)| page.media.eq_ignore_ascii_case(k)).map_or("Custom", |(_, l)| *l);
     egui::ComboBox::from_id_salt("media").selected_text(label).width(200.0).show_ui(ui, |ui| {
@@ -536,7 +558,6 @@ pub fn page(ui: &mut Ui, editor: &mut Editor, settings: &mut Settings, mat: &mut
                 report(status, editor.set_registration(Some(new)));
             }
         }
-        ui.weak("Keep artwork and cut lines clear of the marks.");
     }
 
     ui.separator();

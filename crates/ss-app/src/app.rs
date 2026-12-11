@@ -8,9 +8,12 @@ use ss_doc::{Align, CutAction, Document, ImageData, Object, ObjectId, ObjectKind
 use ss_geom::{Affine, Point, Vec2};
 use ss_geom::offset::Join;
 
-use crate::canvas::{Canvas, Tool, tool_key};
-use crate::panels;
+use crate::canvas::{ACTUAL_SIZE_ZOOM, Canvas, Tool, tool_key};
+use crate::icons;
 use crate::mock_send::MockSendPanel;
+use crate::panels;
+use crate::quick_bar::QuickBar;
+use crate::shell::{DockPanel, ShellState, WorkMode, tool_options_available};
 use crate::trace_panel::TracePanel;
 use crate::workspace::{CloseStep, DocumentTab, NEW_MAT_MEDIA, TabId, Workspace};
 
@@ -77,6 +80,8 @@ pub enum Action {
     ZoomOut,
     Nudge(f64, f64),
     SetTool(Tool),
+    /// Switches between the Design and Send workflow tabs.
+    SetMode(WorkMode),
     About,
 }
 
@@ -118,8 +123,10 @@ pub struct StudioApp {
     last_text: TextData,
     about: bool,
     last_title: String,
-    /// Expands the Auto-Trace & Magic Wand panel on the next frame.
-    open_trace_panel: bool,
+    /// Workflow mode and the open right-dock drawer; never part of the document.
+    shell: ShellState,
+    /// Keep proportions when the Quick-Access W/H fields change the size.
+    lock_aspect: bool,
 }
 
 fn shortcut(m: Modifiers, k: Key) -> KeyboardShortcut {
@@ -193,7 +200,8 @@ impl StudioApp {
             last_text: TextData { font_family: "DejaVu Sans".into(), ..TextData::default() },
             about: false,
             last_title: String::new(),
-            open_trace_panel: false,
+            shell: ShellState::default(),
+            lock_aspect: true,
         };
         app.apply_theme(&cc.egui_ctx);
         let page = app.ws.tab().editor.doc.page.rect();
@@ -595,7 +603,7 @@ impl StudioApp {
                 }
             }
             Action::GroupByColor => match self.ws.tab_mut().editor.group_by_color() {
-                Ok(n) => self.status = format!("Made {n} colour group(s)"),
+                Ok(n) => self.status = format!("Made {n} color group(s)"),
                 Err(e) => self.status = e.to_string(),
             },
             Action::ConvertTextToPaths => match self.ws.tab_mut().editor.convert_text_to_paths() {
@@ -669,9 +677,20 @@ impl StudioApp {
                 self.canvas.abort_node_drag(&mut self.ws.tab_mut().editor);
                 self.tool_state.set_active(t);
                 self.canvas.cancel_interaction();
-                self.open_trace_panel |= t == Tool::MagicWand;
+                if t == Tool::MagicWand {
+                    self.shell.open_if_closed(DockPanel::TraceWand);
+                }
                 if t == Tool::EditPoints {
                     self.status = "Edit Points: select one ungrouped path, then drag its points and handles".into();
+                }
+            }
+            Action::SetMode(mode) => {
+                if self.shell.set_mode(mode) {
+                    self.canvas.abort_node_drag(&mut self.ws.tab_mut().editor);
+                    self.canvas.cancel_crop();
+                    self.canvas.cancel_interaction();
+                    self.tool_state.cancel();
+                    self.status = format!("{} mode", mode.label());
                 }
             }
             Action::About => self.about = true,
@@ -682,10 +701,18 @@ impl StudioApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        let designing = self.shell.mode == WorkMode::Design;
         for (s, a) in shortcuts() {
+            // Sending is read-only: nothing on the mat can be deleted by a stray key.
+            if !designing && a == Action::Delete {
+                continue;
+            }
             if ctx.input_mut(|i| i.consume_shortcut(&s)) {
                 actions.push(a);
             }
+        }
+        if !designing {
+            return;
         }
         ctx.input(|i| {
             if i.modifiers.any() {
@@ -778,7 +805,7 @@ impl StudioApp {
                 item(ui, "Intersect", Action::Intersect, many, actions);
                 item(ui, "Offset…", Action::OffsetDialog, any, actions);
                 ui.separator();
-                item(ui, "Group by colour", Action::GroupByColor, true, actions);
+                item(ui, "Group by color", Action::GroupByColor, true, actions);
                 item(ui, "Edit text…", Action::EditText, self.ws.tab_mut().editor.selection.len() == 1, actions);
                 item(ui, "Convert text to path", Action::ConvertTextToPaths, any, actions);
                 ui.separator();
@@ -789,10 +816,10 @@ impl StudioApp {
                 ui.menu_button("Align", |ui| {
                     for (l, a) in [
                         ("Left", Align::Left),
-                        ("Centre horizontally", Align::CenterH),
+                        ("Center horizontally", Align::CenterH),
                         ("Right", Align::Right),
                         ("Top", Align::Top),
-                        ("Centre vertically", Align::CenterV),
+                        ("Center vertically", Align::CenterV),
                         ("Bottom", Align::Bottom),
                     ] {
                         item(ui, l, Action::Align(a), many, actions);
@@ -818,7 +845,7 @@ impl StudioApp {
                 let mut changed = ui.checkbox(&mut self.settings.show_grid, "Show grid").changed();
                 changed |= ui.checkbox(&mut self.settings.snap_to_grid, "Snap to grid").changed();
                 ui.menu_button("Units", |ui| {
-                    changed |= ui.radio_value(&mut self.settings.units, Units::Mm, "Millimetres").changed();
+                    changed |= ui.radio_value(&mut self.settings.units, Units::Mm, "Millimeters").changed();
                     changed |= ui.radio_value(&mut self.settings.units, Units::Inch, "Inches").changed();
                 });
                 ui.menu_button("Theme", |ui| {
@@ -847,6 +874,26 @@ impl StudioApp {
     }
 
     fn tab_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let mut picked = None;
+        egui::Sides::new().shrink_left().show(ui, |ui| self.document_tabs(ui, actions), |ui| {
+            // Right-to-left, so Send is added first to read "Design | Send".
+            for mode in WorkMode::ALL.into_iter().rev() {
+                let tip = match mode {
+                    WorkMode::Design => "Design: draw, trace and arrange on the mat",
+                    WorkMode::Send => "Send: choose cut settings and send the job to the cutter",
+                };
+                let label = egui::RichText::new(mode.label()).strong();
+                if ui.add(egui::Button::selectable(self.shell.mode == mode, label).min_size(egui::vec2(64.0, 24.0))).on_hover_text(tip).clicked() {
+                    picked = Some(mode);
+                }
+            }
+        });
+        if let Some(mode) = picked {
+            actions.push(Action::SetMode(mode));
+        }
+    }
+
+    fn document_tabs(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         egui::ScrollArea::horizontal().id_salt("tab-scroll").auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, t) in self.ws.tabs.iter().enumerate() {
@@ -872,6 +919,151 @@ impl StudioApp {
                 }
             });
         });
+    }
+
+    /// The slim bar under the tabs: size, colors and quick actions for a selection, zoom and mat
+    /// information otherwise.
+    fn quick_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let zoom_percent = self.canvas.view.zoom / ACTUAL_SIZE_ZOOM * 100.0;
+        let mat = self.canvas.mat;
+        egui::Panel::top("quick").show(ui, |ui| {
+            let editor = &mut self.ws.tab_mut().editor;
+            let bounds = self.canvas.bounds_of(&editor.selection);
+            QuickBar { editor, bounds, settings: &self.settings, mat, zoom_percent, lock_aspect: &mut self.lock_aspect }.show(ui, actions, &mut self.status);
+        });
+    }
+
+    /// The left rail of drawing tools.
+    fn tool_rail(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::Panel::left("tools").resizable(false).exact_size(46.0).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (i, t) in Tool::ALL.into_iter().enumerate() {
+                    if i == 2 || i == 8 {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                    }
+                    let r = icons::icon_button(ui, egui::vec2(38.0, 34.0), self.tool_state.active() == t, true, |p, c, s, col| icons::paint_tool(p, c, s, t, col));
+                    let r = r.on_hover_ui(|ui| {
+                        ui.set_max_width(260.0);
+                        ui.strong(format!("{} ({:?})", t.label(), tool_key(t)));
+                        ui.weak(t.hint());
+                    });
+                    if r.clicked() {
+                        actions.push(Action::SetTool(t));
+                    }
+                }
+            });
+        });
+    }
+
+    /// The narrow icon strip on the right edge that opens one drawer at a time.
+    fn right_dock(&mut self, ui: &mut egui::Ui) {
+        let tool = self.tool_state.active();
+        egui::Panel::right("dock").resizable(false).exact_size(46.0).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let dock_button = |ui: &mut egui::Ui, shell: &mut ShellState, panel: DockPanel| {
+                    let open = shell.active_panel == Some(panel);
+                    let r = icons::icon_button(ui, egui::vec2(38.0, 34.0), open, true, |p, c, s, col| icons::paint_dock(p, c, s, panel, col));
+                    if r.on_hover_text(panel.tooltip()).clicked() {
+                        shell.toggle_panel(panel);
+                    }
+                };
+                dock_button(ui, &mut self.shell, DockPanel::PageSetup);
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+                if tool_options_available(tool) {
+                    dock_button(ui, &mut self.shell, DockPanel::ToolOptions);
+                }
+                for panel in DockPanel::EDITING {
+                    dock_button(ui, &mut self.shell, panel);
+                }
+            });
+        });
+    }
+
+    /// The open drawer, if any. Returns whether settings changed and should be saved.
+    fn drawer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, actions: &mut Vec<Action>) -> bool {
+        let tool = self.tool_state.active();
+        let mut save_settings = false;
+        if let Some(panel) = self.shell.active_panel {
+            let mut close = false;
+            egui::Panel::right("drawer").resizable(false).exact_size(300.0).show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.heading(panel.label());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("×").on_hover_text("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let DocumentTab { editor, active_layer, .. } = self.ws.tab_mut();
+                    let layer = *active_layer;
+                    match panel {
+                        DockPanel::PageSetup => {
+                            let change = panels::page(ui, editor, &mut self.settings, &mut self.canvas.mat, actions, &mut self.status);
+                            save_settings |= change.settings;
+                            if change.page {
+                                self.canvas.fit_to(self.canvas.fit_rect(editor.doc.page.rect()));
+                            }
+                        }
+                        DockPanel::Properties => {
+                            let b = self.canvas.bounds_of(&editor.selection);
+                            panels::properties(ui, editor, b, self.settings.units, actions, &mut self.status);
+                        }
+                        DockPanel::ImageEffects => self.trace.effects_ui(ui, editor, &mut self.canvas, &mut self.status),
+                        DockPanel::TraceWand => {
+                            if tool == Tool::MagicWand {
+                                self.trace.wand_ui(ui, editor, &mut self.canvas);
+                                ui.separator();
+                            }
+                            self.trace.ui(ui, editor, layer, &mut self.canvas, &mut self.status);
+                        }
+                        DockPanel::Replicate => panels::replicate(ui, editor, self.settings.units, &mut self.status),
+                        DockPanel::Layers => panels::layers(ui, editor, active_layer),
+                        DockPanel::ToolOptions => match tool {
+                            Tool::EditPoints => self.canvas.edit_points_ui(ui, editor, &mut self.status),
+                            Tool::Eraser => {
+                                ui.horizontal(|ui| {
+                                    ui.label("Brush");
+                                    ui.selectable_value(&mut self.canvas.eraser_shape, ss_geom::tools::BrushShape::Round, "Round");
+                                    ui.selectable_value(&mut self.canvas.eraser_shape, ss_geom::tools::BrushShape::Square, "Square");
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Radius");
+                                    ui.add(egui::DragValue::new(&mut self.canvas.eraser_radius_mm).range(0.2..=50.0).speed(0.1).suffix(" mm"));
+                                });
+                            }
+                            _ => {}
+                        },
+                    }
+                });
+            });
+            if close {
+                self.shell.close_panel();
+            }
+        }
+        let editor = &mut self.ws.tab_mut().editor;
+        // Undo, redo and the sliders all land here, so the wand follows the image's colors.
+        self.trace.sync_adjustments(ctx, editor, &mut self.canvas);
+        if self.shell.active_panel != Some(DockPanel::TraceWand)
+            && tool != Tool::MagicWand
+            && !self.trace.has_wand_selection()
+            && !self.canvas.trace_preview.is_empty()
+        {
+            self.canvas.trace_preview.clear();
+            self.canvas.clear_wand_overlay();
+            self.trace.reset();
+        }
+        save_settings
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -1084,98 +1276,37 @@ impl eframe::App for StudioApp {
         self.keyboard(&ctx, &mut actions);
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui, &mut actions));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, &mut actions));
-        egui::Panel::left("tools").resizable(false).exact_size(96.0).show(ui, |ui| {
-            ui.add_space(4.0);
-            for t in Tool::ALL {
-                let r = ui.add_sized([84.0, 26.0], egui::Button::selectable(self.tool_state.active() == t, t.label()));
-                if r.on_hover_text(format!("{} ({:?})", t.hint(), tool_key(t))).clicked() {
-                    actions.push(Action::SetTool(t));
-                }
-            }
-        });
+        egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui, &mut actions));
+        let designing = self.shell.mode == WorkMode::Design;
+        self.canvas.view_only = !designing;
+        let tool = self.tool_state.active();
+        self.shell.sync_tool(tool);
         let mut save_settings = false;
-        egui::Panel::right("side").default_size(300.0).min_size(240.0).show(ui, |ui| {
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let tool = self.tool_state.active();
-                let DocumentTab { editor, active_layer, .. } = self.ws.tab_mut();
-                let layer = *active_layer;
-                if matches!(tool, Tool::Eraser | Tool::Knife | Tool::EditPoints | Tool::MagicWand) {
-                    egui::CollapsingHeader::new("Tool Options").default_open(true).show(ui, |ui| {
-                        ui.weak(tool.hint());
-                        if tool == Tool::EditPoints {
-                            self.canvas.edit_points_ui(ui, editor, &mut self.status);
-                        }
-                        if tool == Tool::MagicWand {
-                            self.trace.wand_ui(ui, editor, &mut self.canvas);
-                        }
-                        if tool == Tool::Eraser {
-                            ui.horizontal(|ui| {
-                                ui.label("Brush");
-                                ui.selectable_value(&mut self.canvas.eraser_shape, ss_geom::tools::BrushShape::Round, "Round");
-                                ui.selectable_value(&mut self.canvas.eraser_shape, ss_geom::tools::BrushShape::Square, "Square");
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Radius");
-                                ui.add(egui::DragValue::new(&mut self.canvas.eraser_radius_mm).range(0.2..=50.0).speed(0.1).suffix(" mm"));
-                            });
-                        }
-                    });
-                }
-                egui::CollapsingHeader::new("Page Setup").default_open(true).show(ui, |ui| {
-                    let change = panels::page(ui, editor, &mut self.settings, &mut self.canvas.mat, &mut actions, &mut self.status);
-                    save_settings |= change.settings;
-                    if change.page {
-                        self.canvas.fit_to(self.canvas.fit_rect(editor.doc.page.rect()));
-                    }
-                });
-                egui::CollapsingHeader::new("Send").default_open(true).show(ui, |ui| {
+        if designing {
+            self.quick_bar(ui, &mut actions);
+            self.tool_rail(ui, &mut actions);
+            self.right_dock(ui);
+            save_settings = self.drawer(ui, &ctx, &mut actions);
+            if self.trace.take_select_request() {
+                self.tool_state.set_active(Tool::Select);
+            }
+        } else {
+            egui::Panel::right("send").default_size(340.0).min_size(280.0).show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.heading("Send to Cutter");
+                ui.separator();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    let editor = &mut self.ws.tab_mut().editor;
                     self.send.ui(ui, editor, &mut self.status);
                 });
-                if let Some(overlay) = self.send.poll(&ctx, &mut self.status) {
-                    self.canvas.overlay = overlay;
-                }
-                egui::CollapsingHeader::new("Image Effects").id_salt("image-effects").show(ui, |ui| {
-                    self.trace.effects_ui(ui, editor, &mut self.canvas, &mut self.status);
-                });
-                // Undo, redo and the sliders all land here, so the wand follows the image's colours.
-                self.trace.sync_adjustments(&ctx, editor, &mut self.canvas);
-                // The Magic Wand shares this one panel with Auto-Trace; it opens when the wand is picked.
-                let mut trace_header = egui::CollapsingHeader::new("Auto-Trace & Magic Wand").id_salt("auto-trace");
-                if std::mem::take(&mut self.open_trace_panel) {
-                    trace_header = trace_header.open(Some(true));
-                }
-                let trace_open = trace_header.show(ui, |ui| {
-                    self.trace.ui(ui, editor, layer, &mut self.canvas, &mut self.status);
-                });
-                if self.trace.take_select_request() {
-                    self.tool_state.set_active(Tool::Select);
-                }
-                if trace_open.body_response.is_none()
-                    && tool != Tool::MagicWand
-                    && !self.trace.has_wand_selection()
-                    && !self.canvas.trace_preview.is_empty()
-                {
-                    self.canvas.trace_preview.clear();
-                    self.canvas.clear_wand_overlay();
-                    self.trace.reset();
-                }
-                egui::CollapsingHeader::new("Properties").show(ui, |ui| {
-                    let b = self.canvas.bounds_of(&editor.selection);
-                    panels::properties(ui, editor, b, self.settings.units, &mut actions, &mut self.status);
-                });
-                egui::CollapsingHeader::new("Replicate").show(ui, |ui| {
-                    panels::replicate(ui, editor, self.settings.units, &mut self.status);
-                });
-                egui::CollapsingHeader::new("Layers").show(ui, |ui| {
-                    panels::layers(ui, editor, active_layer);
-                });
             });
-        });
+        }
+        if let Some(overlay) = self.send.poll(&ctx, &mut self.status) {
+            self.canvas.overlay = overlay;
+        }
         if save_settings {
             self.save_settings();
         }
-        egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui, &mut actions));
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let DocumentTab { editor, active_layer, .. } = self.ws.tab_mut();
             self.canvas.show(ui, editor, &mut self.tool_state, &self.settings, *active_layer, &mut actions, &mut self.status);
@@ -1210,6 +1341,31 @@ impl eframe::App for StudioApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_facing_text_uses_american_spelling() {
+        let sources = [
+            ("app.rs", include_str!("app.rs")),
+            ("panels.rs", include_str!("panels.rs")),
+            ("trace_panel.rs", include_str!("trace_panel.rs")),
+            ("mock_send.rs", include_str!("mock_send.rs")),
+            ("quick_bar.rs", include_str!("quick_bar.rs")),
+            ("shell.rs", include_str!("shell.rs")),
+            ("icons.rs", include_str!("icons.rs")),
+        ];
+        for (name, src) in sources {
+            // Built at run time so this test does not match itself.
+            let lower = src.to_lowercase();
+            for word in [["col", "our"].concat(), ["cen", "tre"].concat()] {
+                assert!(!lower.contains(&word), "{name} uses the British spelling '{word}'");
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_accepts_pointer_tools_by_default() {
+        assert!(!Canvas::default().view_only);
+    }
 
     #[test]
     fn load_image_accepts_png_and_jpeg_only() {

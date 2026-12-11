@@ -50,10 +50,10 @@ pub fn tool_key(tool: Tool) -> Key {
     }
 }
 
-/// Screen position = canvas centre + `offset` + document mm × `zoom`.
+/// Screen position = canvas center + `offset` + document mm × `zoom`.
 #[derive(Debug, Clone, Copy)]
 pub struct View {
-    /// Offset in screen points from the canvas centre to document `(0, 0)`.
+    /// Offset in screen points from the canvas center to document `(0, 0)`.
     pub offset: egui::Vec2,
     pub zoom: f32,
 }
@@ -171,6 +171,8 @@ pub struct Canvas {
     /// The crop rectangle being drawn, as UV of the whole image; the document only changes on Apply.
     crop_pending: Option<[f64; 4]>,
     crop_drag: Option<CropDrag>,
+    /// Pan and zoom only: set in Send mode, where the design is shown but not edited.
+    pub view_only: bool,
 }
 
 /// What the pointer is doing while the crop rectangle is edited.
@@ -238,6 +240,7 @@ impl Default for Canvas {
             crop_image: None,
             crop_pending: None,
             crop_drag: None,
+            view_only: false,
         }
     }
 }
@@ -468,7 +471,7 @@ impl Canvas {
         self.wand_click = None;
     }
 
-    /// Zooms around the centre of the canvas.
+    /// Zooms around the center of the canvas.
     pub fn zoom_by(&mut self, factor: f32) {
         self.auto_fit = None;
         if self.last_rect.is_positive() {
@@ -849,7 +852,7 @@ impl Canvas {
             }
         }
 
-        if !panning && !(space && !typing) {
+        if !panning && !(space && !typing) && !self.view_only {
             let pointer_doc = resp.interact_pointer_pos().map(|p| self.view.to_doc(origin, p));
             let press_doc = press.map(|p| self.view.to_doc(origin, p));
             let mut completed = None;
@@ -1440,7 +1443,7 @@ impl Canvas {
         out
     }
 
-    /// Nodes of the edited path: dark grey squares, the selected one white with its blue handles
+    /// Nodes of the edited path: dark gray squares, the selected one white with its blue handles
     /// and its outgoing segment in red.
     fn paint_nodes(&self, painter: &egui::Painter, origin: Pos2, nodes: &NodePath, m: Affine, selected: Option<NodeId>) {
         let v = self.view;

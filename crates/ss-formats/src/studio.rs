@@ -10,7 +10,7 @@
 //!
 //! The document is a tree of size-prefixed blocks (`0x01`, u32 size counting itself, body).
 //! A shape record is `0x00, block A (properties + local outline), 65-byte transform
-//! (3×3 row-major f32 matrix + extents), block P (outline in page millimetres), 0x01 u64 serial,
+//! (3×3 row-major f32 matrix + extents), block P (outline in page millimeters), 0x01 u64 serial,
 //! block C, [u32 len + UTF-8 name]` (the name is absent in v4). Raw bytes between blocks can
 //! look like block headers, so every candidate offset is tried and a record is accepted only
 //! when its P block parses as a path that consumes the block exactly.
@@ -95,7 +95,7 @@ pub struct StudioShape {
     pub serial: u64,
     /// Row-major 3×3 matrix mapping the local outline (block A) into the parent's space.
     pub matrix: [f32; 9],
-    /// Outline in page millimetres (block P).
+    /// Outline in page millimeters (block P).
     pub outline: Vec<StudioSubpath>,
     /// `key=value;` effect parameters found in block A, e.g. `...;effect=puncher`.
     pub effects: Vec<String>,
@@ -118,7 +118,7 @@ pub struct StudioShape {
 /// `uv` stretches the image over the bounding box of the local outline
 /// (`[w/width_px, 0, x0; 0, h/height_px, y0]`); `adjust` holds the user's pattern scale and
 /// rotation. Checked against Silhouette Studio's own SVG export, the tile drawn is the image scaled
-/// uniformly by `max(uv[0], uv[4])`, flipped vertically, transformed by `adjust` and centred on
+/// uniformly by `max(uv[0], uv[4])`, flipped vertically, transformed by `adjust` and centerd on
 /// that bounding box.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PatternMatrices {
@@ -137,9 +137,9 @@ impl PatternMatrices {
             return Affine::new([u[0], u[3], u[1], u[4], u[2], u[5]]);
         }
         let (w, h) = (f64::from(width_px), f64::from(height_px));
-        let centre = Vec2::new(u[2] + u[0] * w / 2.0, u[5] + u[4] * h / 2.0);
+        let center = Vec2::new(u[2] + u[0] * w / 2.0, u[5] + u[4] * h / 2.0);
         let adjust = Affine::new([a[0], a[3], a[1], a[4], 0.0, 0.0]);
-        Affine::translate(centre)
+        Affine::translate(center)
             * Affine::scale(u[0].max(u[4]))
             * Affine::FLIP_Y
             * adjust
@@ -180,7 +180,7 @@ fn fit_affine(local: &[StudioSubpath], page: &[StudioSubpath]) -> Option<Affine>
     if l.len() != p.len() || l.len() < 3 {
         return None;
     }
-    // Centre both point sets to keep the normal equations well conditioned.
+    // Center both point sets to keep the normal equations well conditioned.
     let mean = |v: &[(f64, f64)]| {
         let n = v.len() as f64;
         v.iter().fold((0.0, 0.0), |a, q| (a.0 + q.0 / n, a.1 + q.1 / n))
@@ -213,7 +213,7 @@ fn fit_affine(local: &[StudioSubpath], page: &[StudioSubpath]) -> Option<Affine>
     (worst < 0.05).then_some(m)
 }
 
-/// Exact pattern placement: image pixels to page millimetres, as Silhouette Studio draws it.
+/// Exact pattern placement: image pixels to page millimeters, as Silhouette Studio draws it.
 pub fn pattern_affine(s: &StudioShape, img: &StudioImage) -> Option<Affine> {
     let mats = s.pattern?;
     let local = s.image_fill.as_ref()?.local.as_deref()?;

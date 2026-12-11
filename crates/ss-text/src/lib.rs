@@ -1,5 +1,5 @@
 //! Text to cut paths: finds installed fonts with `fontdb` and turns glyph outlines from `ab_glyph`
-//! into Bézier paths in millimetres, keeping the font's own quadratic and cubic curves.
+//! into Bézier paths in millimeters, keeping the font's own quadratic and cubic curves.
 //!
 //! Layout is deliberately simple: left-aligned lines, horizontal advances, legacy `kern` table
 //! pairs and extra letter spacing. Complex shaping (ligatures, right-to-left scripts) is out of
@@ -21,7 +21,7 @@ const MONO: &[&str] = &["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono",
 pub enum TextError {
     #[error("no usable fonts are installed")]
     NoFonts,
-    #[error("text size must be a positive number of millimetres")]
+    #[error("text size must be a positive number of millimeters")]
     InvalidSize,
     #[error("the font file for {0} could not be read")]
     Unreadable(String),

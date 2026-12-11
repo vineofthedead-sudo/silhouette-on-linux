@@ -26,7 +26,7 @@ protocol — no Windows, no Wine, no virtual machine.
 | Design canvas (pan, zoom, grid, snap, cut border) | ✅ Implemented | |
 | Drawing tools (select, edit points, rectangle, ellipse, line, polyline, freehand) | ✅ Implemented | Freehand input is fitted to smooth Béziers; Edit Points supports live node/handle dragging, insertion, deletion, Break Path, Corner/Smooth, Make Flat/Curve, and Simplify |
 | Selection, Transform & Replicate | ✅ Implemented | Handles + numeric X/Y/W/H, aspect lock, rotate, flip, align, distribute; Replicate panel (directional duplicates, mirror copies, rows/columns, grid array, Fill Page) |
-| Group / ungroup, compound paths, group by colour | ✅ Implemented | |
+| Group / ungroup, compound paths, group by color | ✅ Implemented | |
 | Boolean weld / subtract / intersect | ✅ Implemented | |
 | Offset (round / miter / bevel, internal & external) | ✅ Implemented | |
 | Layers (visibility, lock, reorder, per-layer objects) | ✅ Implemented | |
@@ -36,11 +36,11 @@ protocol — no Windows, no Wine, no virtual machine.
 | Knife & Eraser tools | ✅ Implemented | Straight (`Shift`-snap) / freehand (`Ctrl`-drag) Knife slicing; Round / Square brush Eraser subtraction preserving `EvenOdd` holes |
 | Auto-Trace, Magic Wand (`W`) & Extract to Layer | ✅ Implemented | Gaussian pre-smoothed (`Scale`) sub-pixel Marching Squares + Bézier fitting, perceptual (OKLab) Magic Wand (`Tolerance` re-evaluates live, `Eyedropper`, `Point Sample`/`3x3 Average`, `Shift` add, `Alt` subtract, `Contiguous`, `Invert`), non-destructive `Extract to Layer` / `Extract Outer Base Layer` (`consumed_mask` punch-out + `Reset Extracted Mask`), `Fill interior holes` with a `Max hole (px)` limit, and `Trace & Detach` |
 | Image Effects panel | ✅ Implemented | Drag-select `Crop Image` (draw a rectangle, adjust 4 corners/4 edges, shaded exterior, `Apply Crop`/`Enter`, `Cancel`/`Esc`, `Reset Crop`) and non-destructive `Saturation`/`Contrast`/`Brightness` sliders (−100…100) with `Reset Adjustments`; the canvas and the live Magic Wand selection refresh while you drag, and extracted pixels and vector layers are never disturbed |
-| Paper-piecing workflow | ✅ Implemented | `Extract to Layer` fills each piece with its sampled colour plus a thin darker cut outline, so stacked layers read like coloured cardstock; target `New Layer`, `Append to Active Layer` (or `Shift`+Extract), or `Append to Matching-Color Layer`; the source image is pinned to the back; `Knockout White Background` (optional auto) hides the outer white; Magic Wand and Auto-Trace share one panel |
-| Non-destructive Outer Base & solid pieces | ✅ Implemented | `Extract Outer Base Layer` leaves the source image whole; `Fill interior holes` (default on) makes each extracted piece solid; the new shape is selected and the Select tool activates |
+| Paper-piecing workflow | ✅ Implemented | `Extract to Layer` fills each piece with its sampled color plus a thin darker cut outline, so stacked layers read like colored cardstock; target `New Layer`, `Append to Active Layer` (or `Shift`+Extract), or `Append to Matching-Color Layer`; the source image is pinned to the back; `Knockout White Background` (optional auto) hides the outer white; Magic Wand and Auto-Trace share one panel |
+| Non-destructive Outer Base & solid pieces | ✅ Implemented | `Extract Outer Base Layer` leaves the source image whole; `Fill interior holes` (default off) makes each extracted piece solid; the new shape is selected and the Select tool activates |
 | Compound paths | ✅ Implemented | `Ctrl+E` Make / `Ctrl+Shift+E` Release Compound Path from the Object menu, right-click menu and Properties; deleting a point of a triangular hole removes the hole |
-| Cross-tab copy & paste, per-layer SVG | ✅ Implemented | Paste into another tab recreates the source layer by name with geometry, colours and cut action intact; SVG export writes one `<g id="layer">` per layer with explicit fill/stroke |
-| Send Cut Mode | ✅ Implemented | Simple / By Line Color / By Fill Color / By Layer selector above the Send wizard; per-group Cut on/off, Auto-Weld (fill colours), Force / Speed / Passes / Blade Depth and Pause after |
+| Cross-tab copy & paste, per-layer SVG | ✅ Implemented | Paste into another tab recreates the source layer by name with geometry, colors and cut action intact; SVG export writes one `<g id="layer">` per layer with explicit fill/stroke |
+| Send Cut Mode | ✅ Implemented | Simple / By Line Color / By Fill Color / By Layer selector above the Send wizard; per-group Cut on/off, Auto-Weld (fill colors), Force / Speed / Passes / Blade Depth and Pause after |
 | Multi-tab documents | ✅ Implemented | One tab per design with its own undo history, layers, mat and pan/zoom; `•` marks unsaved changes, `×` / `Ctrl+W` closes, `+` / `Ctrl+T` adds a 12 × 12 in mat; closing a dirty tab or the window asks *Save changes to '<name>' before closing?* |
 | Warp / nest tools | ❌ Not yet implemented | |
 | `.studio3` / `.studio` read | ✅ Implemented | Validated against 178 real-world and 39 stock files, including solid/gradient/pattern fills, strokes, placed images, and embedded preview fidelity |
@@ -187,9 +187,9 @@ path on the canvas), or a `.gpgl` file for later use.
   is reused). `Ctrl+T` or `+` opens a new 12 × 12 in mat, `Ctrl+W` or `×`
   closes a tab. Imported files keep their name for *Save* and *Export*.
 - **Paper piecing:** place a picture, optionally *Knockout White Background*,
-  click a colour with the Magic Wand (`W`), then *Extract to Layer* (`Shift`
+  click a color with the Magic Wand (`W`), then *Extract to Layer* (`Shift`
   appends to the active layer). Each extraction becomes a filled, outlined
-  paper layer above the picture. Repeat per colour; *Extract Outer Base Layer*
+  paper layer above the picture. Repeat per color; *Extract Outer Base Layer*
   adds the backing shape underneath.
 - **Images:** *File → Place image…* adds a PNG or JPEG. The *Page* tab sets a
   background image. Images are shown and exported but never cut.

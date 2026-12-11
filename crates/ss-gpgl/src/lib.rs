@@ -24,7 +24,7 @@ pub use sim::{SimRegistration, Simulation, simulate};
 /// Command terminator.
 pub const ETX: u8 = 0x03;
 pub const ESC: u8 = 0x1b;
-/// Cutter units per millimetre.
+/// Cutter units per millimeter.
 pub const UNITS_PER_MM: f64 = 20.0;
 
 /// Raw control and query sequences.
@@ -47,12 +47,12 @@ pub mod control {
     pub const FA_QUERY: &[u8] = b"FA\x03";
 }
 
-/// Millimetres to cutter units.
+/// Millimeters to cutter units.
 pub fn to_units(mm: f64) -> i64 {
     (mm * UNITS_PER_MM).round() as i64
 }
 
-/// Cutter units to millimetres.
+/// Cutter units to millimeters.
 pub fn from_units(units: f64) -> f64 {
     units / UNITS_PER_MM
 }

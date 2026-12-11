@@ -190,7 +190,7 @@ pub fn import(data: &[u8]) -> Result<Document, DxfError> {
     Ok(doc)
 }
 
-/// Exports visible objects as LWPOLYLINEs in millimetres, y flipped to DXF's y-up convention.
+/// Exports visible objects as LWPOLYLINEs in millimeters, y flipped to DXF's y-up convention.
 pub fn export(doc: &Document, tolerance: f64) -> Result<Vec<u8>, DxfError> {
     let mut drawing = Drawing::new();
     // LWPOLYLINE needs R14+; R2000 also carries $INSUNITS.

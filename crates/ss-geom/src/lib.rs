@@ -1,6 +1,6 @@
 //! Vector geometry engine.
 //!
-//! Coordinates are millimetres, y down, matching the Silhouette document model. Curves are
+//! Coordinates are millimeters, y down, matching the Silhouette document model. Curves are
 //! `kurbo::BezPath`. Booleans and offsets follow the original application's pipeline: flatten to
 //! polygons, run the polygon operation, then optionally refit cubic Beziers.
 

@@ -156,7 +156,7 @@ fn knockout_mask(img: &ImageData, min_channel: u8) -> Option<Vec<u8>> {
 enum TargetChoice {
     NewLayer,
     ActiveLayer,
-    /// The layer already holding this colour, else a new layer.
+    /// The layer already holding this color, else a new layer.
     MatchingColor,
 }
 
@@ -170,7 +170,7 @@ impl TargetChoice {
     }
 }
 
-/// How close (per channel) an existing layer's colour must be to count as the same paper.
+/// How close (per channel) an existing layer's color must be to count as the same paper.
 const MATCH_TOLERANCE: u8 = 24;
 
 /// One Magic Wand click, kept so the selection can be re-evaluated when the tolerance, contiguity or
@@ -179,7 +179,7 @@ const MATCH_TOLERANCE: u8 = 24;
 struct WandSeed {
     pos: (usize, usize),
     mode: WandMode,
-    /// A colour fixed by the eyedropper; otherwise the colour is read from `pos` each time.
+    /// A color fixed by the eyedropper; otherwise the color is read from `pos` each time.
     picked: Option<[u8; 4]>,
 }
 
@@ -189,11 +189,11 @@ pub struct TracePanel {
     preview_outer: bool,
     source: Option<ObjectId>,
     raster_sig: u64,
-    /// Colour adjustments baked into `raster`. A change reloads the pixels but keeps the wand clicks.
+    /// Color adjustments baked into `raster`. A change reloads the pixels but keeps the wand clicks.
     raster_adj: [u32; 3],
     /// The raster changed under a live selection, so the overlay and contours need redrawing.
     preview_stale: bool,
-    /// Document as it was when a colour slider started moving; becomes one undo step when it settles.
+    /// Document as it was when a color slider started moving; becomes one undo step when it settles.
     adjust_before: Option<ss_doc::Document>,
     raster: Option<Raster>,
     dirty: bool,
@@ -202,7 +202,7 @@ pub struct TracePanel {
     wand_mask: Option<Vec<bool>>,
     wand_invert: bool,
     wand_seeds: Vec<WandSeed>,
-    /// While set, the next Magic Wand click picks its colour with the eyedropper.
+    /// While set, the next Magic Wand click picks its color with the eyedropper.
     eyedropper_armed: bool,
     dilate_extract: bool,
     /// Fill pinholes and enclosed rings inside each extracted piece so it cuts as solid paper.
@@ -239,7 +239,7 @@ impl Default for TracePanel {
             wand_seeds: Vec::new(),
             eyedropper_armed: false,
             dilate_extract: true,
-            fill_holes: true,
+            fill_holes: false,
             max_hole_px: DEFAULT_MAX_HOLE_PIXELS,
             select_requested: false,
             extract_target: TargetChoice::NewLayer,
@@ -290,7 +290,7 @@ impl TracePanel {
         self.wand_mask = Some(mask);
     }
 
-    /// The colour the most recent click compares against, for the swatch readout.
+    /// The color the most recent click compares against, for the swatch readout.
     fn wand_reference_color(&self) -> Option<[u8; 4]> {
         let seed = self.wand_seeds.last()?;
         let r = self.raster.as_ref()?;
@@ -326,7 +326,7 @@ impl TracePanel {
             if moved {
                 self.clear_wand_selection();
             } else {
-                // Only the colours changed: the same clicks now select against the new pixels.
+                // Only the colors changed: the same clicks now select against the new pixels.
                 if !self.wand_seeds.is_empty() {
                     self.recompute_wand_mask();
                 }
@@ -350,7 +350,7 @@ impl TracePanel {
         }
     }
 
-    /// Called every frame: when the colours of the traced image changed (slider, undo, redo), reload
+    /// Called every frame: when the colors of the traced image changed (slider, undo, redo), reload
     /// its pixels and refresh the wand selection even if the Auto-Trace panel is collapsed.
     pub fn sync_adjustments(&mut self, ctx: &egui::Context, editor: &Editor, canvas: &mut Canvas) {
         let Some(id) = self.source else { return };
@@ -681,18 +681,18 @@ impl TracePanel {
         ui.add(egui::Slider::new(&mut self.knockout_tolerance, 0..=80).text("White tolerance"));
     }
 
-    /// The Image Effects panel: interactive crop and non-destructive colour adjustments of the
+    /// The Image Effects panel: interactive crop and non-destructive color adjustments of the
     /// selected image. The original pixels, the extracted mask and the vector layers are never touched.
     pub fn effects_ui(&mut self, ui: &mut Ui, editor: &mut Editor, canvas: &mut Canvas, status: &mut String) {
         let Some(id) = canvas.crop_image.or_else(|| Self::target(editor)) else {
-            ui.weak("Select a placed image to crop it or adjust its colours.");
+            ui.weak("Select a placed image to crop it or adjust its colors.");
             return;
         };
         let Some((has_crop, mut adj, size_px)) = (match editor.doc.find(id).map(|o| &o.kind) {
             Some(ObjectKind::Image(img)) => Some((img.crop_rect.is_some(), img.adjustments, (f64::from(img.width_px), f64::from(img.height_px)))),
             _ => None,
         }) else {
-            ui.weak("Select a placed image to crop it or adjust its colours.");
+            ui.weak("Select a placed image to crop it or adjust its colors.");
             return;
         };
         let cropping = canvas.crop_image == Some(id);
@@ -738,7 +738,7 @@ impl TracePanel {
         }
 
         ui.separator();
-        ui.label("Colour");
+        ui.label("Color");
         let range = -ss_geom::adjust::ADJUST_RANGE..=ss_geom::adjust::ADJUST_RANGE;
         let responses = [
             ui.add(egui::Slider::new(&mut adj.saturation, range.clone()).text("Saturation")),
@@ -766,7 +766,7 @@ impl TracePanel {
         let identity = adj.is_identity();
         if ui
             .add_enabled(!identity, egui::Button::new("Reset Adjustments"))
-            .on_hover_text("Back to the original colours")
+            .on_hover_text("Back to the original colors. Adjustments change what the canvas, Magic Wand and tracer see; the image data itself is untouched.")
             .clicked()
         {
             if let Some(before) = self.adjust_before.take() {
@@ -777,7 +777,6 @@ impl TracePanel {
                 Err(e) => *status = format!("Reset Adjustments: {e}"),
             }
         }
-        ui.weak("Colours change what the canvas, Magic Wand and tracer see. The original image data is untouched.");
 
         if self.source == Some(id) && self.ensure_raster(editor, id) {
             self.refresh_stale_preview(ui.ctx(), editor, canvas);
@@ -791,13 +790,13 @@ impl TracePanel {
         let mut reselect = false;
         ui.horizontal(|ui| {
             reselect |= ui.add(egui::Slider::new(&mut self.wand_opts.tolerance, 0.0..=100.0).text("Tolerance")).changed();
-            let tip = "Eyedropper: click a colour on the image to select everything close to it";
+            let tip = "Eyedropper: click a color on the image to select everything close to it";
             if ui.selectable_label(self.eyedropper_armed, "Eyedropper").on_hover_text(tip).clicked() {
                 self.eyedropper_armed = !self.eyedropper_armed;
             }
         });
         if self.eyedropper_armed {
-            ui.weak("Click the image to pick the target colour.");
+            ui.weak("Click the image to pick the target color.");
         }
         if let Some(c) = self.wand_reference_color() {
             ui.horizontal(|ui| {
@@ -826,7 +825,7 @@ impl TracePanel {
         if changed && self.wand_mask.is_some() {
             self.update_wand_preview(ui.ctx(), editor, canvas);
         }
-        ui.weak("Shift+click adds, Alt+click subtracts. Extract and trace options are in Auto-Trace & Magic Wand below.");
+        ui.weak("Shift+click adds · Alt+click subtracts");
     }
 
     /// The selected image, if exactly one placed image is selected.
@@ -864,7 +863,7 @@ impl TracePanel {
         }
     }
 
-    /// The single panel shared by Auto-Trace (threshold) and the Magic Wand (colour selection).
+    /// The single panel shared by Auto-Trace (threshold) and the Magic Wand (color selection).
     pub fn ui(&mut self, ui: &mut Ui, editor: &mut Editor, layer: LayerId, canvas: &mut Canvas, status: &mut String) {
         let Some(id) = Self::target(editor) else {
             ui.weak("Select one placed image, or click one with the Magic Wand (W).");
@@ -948,7 +947,7 @@ impl TracePanel {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .button("Extract to Layer")
-                    .on_hover_text("Fill the pieces with their sampled colour as a paper layer and punch them out of the image. Shift+click appends to the active layer.")
+                    .on_hover_text("Fill the pieces with their sampled color as a paper layer and punch them out of the image. Shift+click appends to the active layer.")
                     .clicked()
                 {
                     self.commit_extract(editor, layer, canvas, false, shift, status);
@@ -1075,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn eyedropper_fixes_the_target_colour_for_the_next_click_only() {
+    fn eyedropper_fixes_the_target_color_for_the_next_click_only() {
         let (mut ed, _) = catalog();
         let ctx = egui::Context::default();
         let mut canvas = Canvas::default();
@@ -1084,7 +1083,7 @@ mod tests {
 
         panel.handle_wand_click(&ctx, Point::new(5.0, 5.0), false, false, &mut ed, &mut canvas, &mut status);
         assert_eq!(panel.wand_seeds[0].picked, None);
-        assert_eq!(panel.wand_reference_color(), Some(RED), "the swatch shows the clicked colour");
+        assert_eq!(panel.wand_reference_color(), Some(RED), "the swatch shows the clicked color");
 
         panel.eyedropper_armed = true;
         panel.handle_wand_click(&ctx, Point::new(15.0, 15.0), false, false, &mut ed, &mut canvas, &mut status);
@@ -1094,7 +1093,7 @@ mod tests {
         assert_eq!(wand_count(&panel), 36);
         assert!(status.contains("#143CC8"), "{status}");
 
-        // The picked colour is fixed: the global selection follows it, not the seed pixel.
+        // The picked color is fixed: the global selection follows it, not the seed pixel.
         panel.wand_opts.contiguous = false;
         panel.recompute_wand_mask();
         assert_eq!(wand_count(&panel), 36);
@@ -1182,7 +1181,7 @@ mod tests {
         assert!(ed.doc.index_of(red.id) > ed.doc.index_of(id));
         assert_eq!(alpha_at(&ed, id, 0, 0), 0, "auto-knockout hid the white page");
         assert_eq!(alpha_at(&ed, id, 5, 5), 0, "extracted pixels are punched out");
-        assert_eq!(alpha_at(&ed, id, 15, 15), 255, "other colours remain");
+        assert_eq!(alpha_at(&ed, id, 15, 15), 255, "other colors remain");
         let layers_after_red = ed.doc.layers.len();
 
         // Shift+Extract appends the blue piece to the active layer instead of adding one.
@@ -1224,6 +1223,11 @@ mod tests {
     }
 
     #[test]
+    fn fill_interior_holes_is_off_by_default() {
+        assert!(!TracePanel::default().fill_holes);
+    }
+
+    #[test]
     fn max_hole_limit_keeps_large_holes_hollow_while_filling_small_ones() {
         let ctx = egui::Context::default();
         // The red square's enclosed white core is 4 px: filled at limit 4, kept hollow at limit 3.
@@ -1231,7 +1235,7 @@ mod tests {
             let (mut ed, id) = catalog();
             let layer = ed.doc.default_layer();
             let mut canvas = Canvas::default();
-            let mut panel = TracePanel { max_hole_px: limit, dilate_extract: false, opts: TraceOptions { min_area_px: 0.0, ..TraceOptions::default() }, ..TracePanel::default() };
+            let mut panel = TracePanel { fill_holes: true, max_hole_px: limit, dilate_extract: false, opts: TraceOptions { min_area_px: 0.0, ..TraceOptions::default() }, ..TracePanel::default() };
             let mut status = String::new();
             panel.handle_wand_click(&ctx, Point::new(5.0, 5.0), false, false, &mut ed, &mut canvas, &mut status);
             panel.commit_extract(&mut ed, layer, &mut canvas, false, false, &mut status);
@@ -1240,6 +1244,7 @@ mod tests {
             assert_eq!(alpha_at(&ed, id, 6, 6), core_alpha, "max hole = {limit}");
         }
     }
+
     #[test]
     fn outer_base_leaves_the_source_image_whole() {
         let (mut ed, id) = catalog();
@@ -1276,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn colour_adjustments_reload_the_raster_and_keep_the_wand_clicks() {
+    fn color_adjustments_reload_the_raster_and_keep_the_wand_clicks() {
         let (mut ed, id) = catalog();
         let ctx = egui::Context::default();
         let mut canvas = Canvas::default();
@@ -1291,7 +1296,7 @@ mod tests {
         assert_eq!(red_only, 32, "the red ring without its white core: {status}");
         assert_eq!(panel.raster.as_ref().unwrap().rgba[(5 * 24 + 5) * 4..][..4], RED);
 
-        // Contrast -100 flattens every colour to one grey, so the same click now fills the page.
+        // Contrast -100 flattens every color to one gray, so the same click now fills the page.
         ed.set_image_adjustments(id, ImageAdjustments { contrast: -100.0, ..ImageAdjustments::default() }).unwrap();
         panel.sync_adjustments(&ctx, &ed, &mut canvas);
         assert_eq!(panel.wand_seeds.len(), 1, "the click is kept, not cleared");
@@ -1304,7 +1309,7 @@ mod tests {
         assert_eq!(shown.pixels[5 * 24 + 5], shown.pixels[0], "so does the canvas texture");
         assert_eq!(img.encoded.len(), original_len, "the stored image data is never rewritten");
 
-        // Undo brings the original colours and the original selection straight back.
+        // Undo brings the original colors and the original selection straight back.
         ed.undo();
         panel.sync_adjustments(&ctx, &ed, &mut canvas);
         assert_eq!(wand_count(&panel), red_only);
@@ -1313,7 +1318,7 @@ mod tests {
         panel.sync_adjustments(&ctx, &ed, &mut canvas);
         assert_eq!(wand_count(&panel), 24 * 24);
 
-        // Moving the image is not a colour change: that still starts a fresh selection.
+        // Moving the image is not a color change: that still starts a fresh selection.
         ed.doc.find_mut(id).unwrap().transform = ss_geom::Affine::translate((10.0, 0.0));
         assert!(panel.prepare(&mut ed, id));
         assert!(panel.wand_seeds.is_empty());
@@ -1347,7 +1352,7 @@ mod tests {
         assert_eq!(img.consumed_mask.as_ref().map(Vec::len), Some(24 * 24));
         assert_eq!(alpha_at(&ed, id, 5, 5), 0, "the canvas texture punches the same pixels");
 
-        // Changing the colours later leaves the extracted pixels exactly where they were.
+        // Changing the colors later leaves the extracted pixels exactly where they were.
         ed.set_image_adjustments(id, ImageAdjustments { saturation: 50.0, ..adj }).unwrap();
         assert!(panel.prepare(&mut ed, id));
         assert_eq!(consumed_count(&panel), extracted);

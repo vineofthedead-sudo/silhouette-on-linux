@@ -31,7 +31,7 @@ impl Rgba {
         Self { r: q(c[0]), g: q(c[1]), b: q(c[2]), a: q(c[3]) }
     }
 
-    /// This colour with each channel scaled by `factor` (0..=1), keeping alpha.
+    /// This color with each channel scaled by `factor` (0..=1), keeping alpha.
     pub fn darker(self, factor: f32) -> Self {
         let f = factor.clamp(0.0, 1.0);
         let q = |v: u8| (f32::from(v) * f).round() as u8;
@@ -133,7 +133,7 @@ pub struct PatternFill {
     pub transform: Option<[f64; 6]>,
 }
 
-/// A linear or radial colour gradient fill.
+/// A linear or radial color gradient fill.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GradientFill {
     /// Sorted `(offset_0_to_1, color)` stops.
@@ -290,7 +290,7 @@ pub struct ImageData {
     /// Optional normalized crop rectangle `[u0, v0, u1, v1]` in `[0.0, 1.0]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop_rect: Option<[f64; 4]>,
-    /// Non-destructive colour adjustments. `encoded` is never rewritten, so they are reversible.
+    /// Non-destructive color adjustments. `encoded` is never rewritten, so they are reversible.
     #[serde(default, skip_serializing_if = "ImageAdjustments::is_identity")]
     pub adjustments: ImageAdjustments,
     /// Decoded, adjusted pixels for the current `adjustments`; rebuilt on demand, never saved.

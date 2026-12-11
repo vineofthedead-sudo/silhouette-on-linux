@@ -186,7 +186,7 @@ impl Editor {
         self.transform_selected("Move", Affine::translate(delta))
     }
 
-    /// Rotates around the selection centre (degrees, clockwise on screen since y points down).
+    /// Rotates around the selection center (degrees, clockwise on screen since y points down).
     pub fn rotate_selected(&mut self, degrees: f64) -> Result<(), EditError> {
         let c = self.selection_bounds().ok_or(EditError::EmptySelection)?.center();
         let m = Affine::translate(c.to_vec2()) * Affine::rotate(degrees.to_radians()) * Affine::translate(-c.to_vec2());
@@ -521,8 +521,8 @@ impl Editor {
     }
 
     /// Groups the selection (or every unlocked visible object when nothing is selected) by
-    /// identical fill and stroke colour. Returns the number of groups made; colours used by a
-    /// single object are left ungrouped, and images (which have no line colour) are never moved.
+    /// identical fill and stroke color. Returns the number of groups made; colors used by a
+    /// single object are left ungrouped, and images (which have no line color) are never moved.
     pub fn group_by_color(&mut self) -> Result<usize, EditError> {
         let targets: HashSet<ObjectId> = if self.selection.is_empty() {
             let doc = &self.doc;
@@ -534,8 +534,8 @@ impl Editor {
             self.selection.iter().copied().collect()
         };
         let key = |o: &Object| (o.layer, o.style.fill, o.style.stroke);
-        type ColourKey = (LayerId, Option<Rgba>, Rgba);
-        let mut buckets: Vec<(ColourKey, Vec<ObjectId>)> = Vec::new();
+        type ColorKey = (LayerId, Option<Rgba>, Rgba);
+        let mut buckets: Vec<(ColorKey, Vec<ObjectId>)> = Vec::new();
         for o in self.doc.objects.iter().filter(|o| targets.contains(&o.id) && !matches!(o.kind, ObjectKind::Image(_))) {
             match buckets.iter_mut().find(|(k, _)| *k == key(o)) {
                 Some((_, ids)) => ids.push(o.id),
@@ -544,15 +544,15 @@ impl Editor {
         }
         buckets.retain(|(_, ids)| ids.len() >= 2);
         if buckets.is_empty() {
-            return Err(EditError::NotApplicable("no two objects share a colour"));
+            return Err(EditError::NotApplicable("no two objects share a color"));
         }
-        self.apply("Group by Colour", |d, sel| {
+        self.apply("Group by Color", |d, sel| {
             sel.clear();
             for ((layer, fill, stroke), ids) in buckets.iter() {
                 let first = d.objects.iter().position(|o| ids.contains(&o.id)).ok_or(EditError::EmptySelection)?;
                 let (children, rest): (Vec<Object>, Vec<Object>) = d.objects.drain(..).partition(|o| ids.contains(&o.id));
                 d.objects = rest;
-                let mut g = Object::path(format!("Colour {}", fill.unwrap_or(*stroke).to_hex()), *layer, BezPath::new());
+                let mut g = Object::path(format!("Color {}", fill.unwrap_or(*stroke).to_hex()), *layer, BezPath::new());
                 g.style = children[0].style.clone();
                 g.cut = children[0].cut;
                 g.kind = ObjectKind::Group { children };
@@ -809,10 +809,10 @@ mod tests {
         let pic = ed.add(Object::image("pic", l, img));
         ed.selection.clear();
         assert_eq!(ed.group_by_color(), Ok(2));
-        assert_eq!(ed.doc.objects.len(), 4, "the picture shares the default colours but stays ungrouped");
+        assert_eq!(ed.doc.objects.len(), 4, "the picture shares the default colors but stays ungrouped");
         assert!(ed.doc.objects.iter().any(|o| o.id == pic));
         let g = &ed.doc.objects[0];
-        assert_eq!(g.name, "Colour #00c800");
+        assert_eq!(g.name, "Color #00c800");
         let ObjectKind::Group { children } = &g.kind else { panic!("expected group") };
         assert_eq!(children.iter().map(|c| c.id).collect::<Vec<_>>(), vec![a, c]);
         ed.undo();

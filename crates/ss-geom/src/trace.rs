@@ -40,7 +40,7 @@ pub enum WandMode {
     Subtract,
 }
 
-/// How the Magic Wand reads a pixel's colour before comparing it.
+/// How the Magic Wand reads a pixel's color before comparing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WandSample {
     /// The exact pixel value.
@@ -64,12 +64,12 @@ impl WandSample {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WandOptions {
-    /// Colour matching tolerance in `0.0..=100.0`. It scales the perceptual (OKLab) distance, where
+    /// Color matching tolerance in `0.0..=100.0`. It scales the perceptual (OKLab) distance, where
     /// 100 equals the distance between pure black and pure white.
     pub tolerance: f64,
     /// When true, flood-fills only 4-connected pixels from the seed; when false, selects globally.
     pub contiguous: bool,
-    /// Whether the seed colour and each candidate pixel are read as a point or a 3x3 average.
+    /// Whether the seed color and each candidate pixel are read as a point or a 3x3 average.
     pub sample: WandSample,
 }
 
@@ -504,7 +504,7 @@ pub fn trace_soft_mask(mask: &[bool], width: usize, height: usize, opts: &TraceO
     contour_paths(&loops, opts.smoothing)
 }
 
-/// Reads the colour the Magic Wand compares against at `pos` (RGBA, straight alpha). Returns
+/// Reads the color the Magic Wand compares against at `pos` (RGBA, straight alpha). Returns
 /// transparent black for an out-of-range position.
 pub fn wand_sample_color(rgba: &[u8], width: usize, height: usize, pos: (usize, usize), sample: WandSample) -> [u8; 4] {
     if width == 0 || height == 0 || pos.0 >= width || pos.1 >= height || rgba.len() < width * height * 4 {
@@ -570,8 +570,8 @@ fn wand_color(lut: &[f64; 256], p: [u8; 4]) -> WandColor {
     }
 }
 
-/// Squared perceptual distance. Colour only counts as far as both pixels are opaque, since the
-/// colour of a transparent pixel is meaningless; the alpha gap is added on its own.
+/// Squared perceptual distance. Color only counts as far as both pixels are opaque, since the
+/// color of a transparent pixel is meaningless; the alpha gap is added on its own.
 fn wand_distance2(a: WandColor, b: WandColor) -> f64 {
     let dl = a.lab[0] - b.lab[0];
     let da = a.lab[1] - b.lab[1];
@@ -582,13 +582,13 @@ fn wand_distance2(a: WandColor, b: WandColor) -> f64 {
 }
 
 /// Magic Wand color selection: flood-fills contiguous matching pixels (or all matching pixels when
-/// `opts.contiguous` is false) within `opts.tolerance` (`0..=100`) of the colour at `seed`.
+/// `opts.contiguous` is false) within `opts.tolerance` (`0..=100`) of the color at `seed`.
 pub fn magic_wand_select(rgba: &[u8], width: usize, height: usize, seed: (usize, usize), opts: &WandOptions) -> Vec<bool> {
     let target = wand_sample_color(rgba, width, height, seed, opts.sample);
     magic_wand_select_color(rgba, width, height, seed, target, opts)
 }
 
-/// Like [`magic_wand_select`] but compares against an explicit `target` colour (for example one
+/// Like [`magic_wand_select`] but compares against an explicit `target` color (for example one
 /// picked with the eyedropper). `seed` is where a contiguous fill starts.
 pub fn magic_wand_select_color(
     rgba: &[u8],
@@ -1254,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_target_colour_drives_the_selection() {
+    fn explicit_target_color_drives_the_selection() {
         let img = two_tone([245, 205, 80, 255], [8, 8, 10, 255], 8);
         let opts = WandOptions { contiguous: false, ..WandOptions::default() };
         // Seeded on the black half but matching yellow: only yellow pixels are chosen.
@@ -1263,7 +1263,7 @@ mod tests {
         assert!(m[0] && !m[7]);
     }
 
-    /// Pixel distance from `p` to the nearest mask boundary pixel centre (searching 4 px around).
+    /// Pixel distance from `p` to the nearest mask boundary pixel center (searching 4 px around).
     fn boundary_distance(mask: &[bool], w: usize, h: usize, p: Point) -> f64 {
         let (mx, my) = (p.x - 0.5, p.y - 0.5);
         let on = |x: isize, y: isize| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask[y as usize * w + x as usize];

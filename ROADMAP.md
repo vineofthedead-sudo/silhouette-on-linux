@@ -11,7 +11,7 @@ where it goes next. For what has been verified and how, see
   pan/zoom with actual-size mode.
 - Tools: select (click/marquee/multi, move/scale/rotate handles), rectangle,
   ellipse, line, polyline, freehand (Bézier-fitted), text.
-- Editing: undo/redo, duplicate, group/ungroup, group by colour, compound
+- Editing: undo/redo, duplicate, group/ungroup, group by color, compound
   paths, weld, subtract, intersect, offset (round/miter/bevel, negative
   supported), align/distribute, z-order arrange, layers, cut-action per object
   (cut / cut edge / sketch / perforate / no cut), stroke color and fill.

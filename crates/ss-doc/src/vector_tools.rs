@@ -389,8 +389,8 @@ impl Editor {
         })
     }
 
-    /// Existing layer whose colour is within `tol` of `color` on every channel, preferring the
-    /// topmost one. Used to append a new colour piece to the layer that already holds that paper.
+    /// Existing layer whose color is within `tol` of `color` on every channel, preferring the
+    /// topmost one. Used to append a new color piece to the layer that already holds that paper.
     pub fn layer_matching_color(&self, color: Rgba, tol: u8) -> Option<LayerId> {
         self.doc.layers.iter().rev().find(|l| l.color.is_near(color, tol)).map(|l| l.id)
     }
@@ -482,7 +482,7 @@ impl Editor {
         })
     }
 
-    /// Updates the colour adjustments of `source` without recording history (pair with
+    /// Updates the color adjustments of `source` without recording history (pair with
     /// [`Editor::commit_edit`] using a snapshot taken when the slider drag began).
     pub fn set_image_adjustments_live(&mut self, source: ObjectId, adjustments: ImageAdjustments) -> bool {
         match self.doc.find_mut(source).map(|o| &mut o.kind) {
@@ -494,7 +494,7 @@ impl Editor {
         }
     }
 
-    /// Sets the colour adjustments of `source` as one undoable edit. The encoded pixels, the
+    /// Sets the color adjustments of `source` as one undoable edit. The encoded pixels, the
     /// crop and the extraction mask are not touched.
     pub fn set_image_adjustments(&mut self, source: ObjectId, adjustments: ImageAdjustments) -> Result<(), EditError> {
         let adjustments = adjustments.clamped();
@@ -513,7 +513,7 @@ impl Editor {
         })
     }
 
-    /// Restores the original colours of `source` as one undoable edit.
+    /// Restores the original colors of `source` as one undoable edit.
     pub fn reset_image_adjustments(&mut self, source: ObjectId) -> Result<(), EditError> {
         match self.doc.find(source).map(|o| &o.kind) {
             Some(ObjectKind::Image(img)) if !img.adjustments.is_identity() => {}
@@ -877,7 +877,7 @@ mod tests {
             .unwrap();
         assert_eq!(ed.doc.layers.len(), 2);
         assert_eq!(ed.doc.find(path_a).unwrap().layer, layer_a);
-        // Paper look: opaque sampled-colour fill with a darker cut outline.
+        // Paper look: opaque sampled-color fill with a darker cut outline.
         let pa = ed.doc.find(path_a).unwrap();
         assert_eq!(pa.style.fill, Some(Rgba::rgb(0xF2, 0x65, 0x22)));
         assert_eq!(pa.style.stroke, Rgba::rgb(0xF2, 0x65, 0x22).darker(0.55));
@@ -1158,7 +1158,7 @@ mod tests {
         let sq = Rect::new(0.0, 0.0, 3.0, 3.0).to_path(0.0);
         ed.extract_to_layer(src, &[sq], (10, 10), &square_mask(0, 3), 0, "Red", red).unwrap();
         let (a, c, m) = image_state(&ed, src);
-        assert_eq!((a, c), (adj, Some(crop)), "extracting must not disturb the colours or the crop");
+        assert_eq!((a, c), (adj, Some(crop)), "extracting must not disturb the colors or the crop");
         let (len, punched) = m.expect("extraction records what it consumed");
         assert_eq!(len, 100, "the mask stays one byte per source pixel");
         assert!(punched > 0);
@@ -1240,7 +1240,7 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(first.len(), 400, "adjusting never changes the pixel grid");
         assert!(first.chunks(4).all(|p| p[3] == 255), "alpha is untouched");
-        assert!(first[0].abs_diff(first[1]) <= 1 && first[1].abs_diff(first[2]) <= 1, "fully desaturated is grey");
+        assert!(first[0].abs_diff(first[1]) <= 1 && first[1].abs_diff(first[2]) <= 1, "fully desaturated is gray");
         assert_ne!(&first[..4], &plain[..4]);
 
         let snapshot = image.clone();

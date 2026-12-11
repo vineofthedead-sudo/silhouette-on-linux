@@ -207,7 +207,7 @@ enum EndArg {
 }
 
 fn parse_perforation(s: &str) -> Result<Perforation, String> {
-    let (cut, gap) = s.split_once(',').ok_or("expected CUT,GAP in millimetres")?;
+    let (cut, gap) = s.split_once(',').ok_or("expected CUT,GAP in millimeters")?;
     let cut_mm: f64 = cut.parse().map_err(|_| "invalid cut length")?;
     let gap_mm: f64 = gap.parse().map_err(|_| "invalid gap length")?;
     if cut_mm <= 0.0 || gap_mm <= 0.0 {

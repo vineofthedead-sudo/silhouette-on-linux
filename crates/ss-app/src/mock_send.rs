@@ -85,7 +85,7 @@ const MATERIALS: &[Material] = &[
     Material { name: "Stamp Material", force: 18, speed: 1, passes: 1, blade_depth: 0.9 },
 ];
 
-/// Cutter conditions that can differ per colour or layer group.
+/// Cutter conditions that can differ per color or layer group.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Condition {
     force: u32,
@@ -215,7 +215,7 @@ fn object_group_key(editor: &Editor, object: &Object, mode: Mode) -> (String, Op
             editor.doc.layer(object.layer).map_or_else(|| "Unknown layer".into(), |layer| layer.name.clone()),
             None,
         ),
-        Mode::Simple => unreachable!("simple mode has no colour or layer groups"),
+        Mode::Simple => unreachable!("simple mode has no color or layer groups"),
     }
 }
 
@@ -229,7 +229,7 @@ fn groups(editor: &Editor, mode: Mode) -> BTreeMap<String, (Option<Rgba>, usize)
     groups
 }
 
-/// Unions the overlapping shapes of one fill-colour group so the cutter traces each merged
+/// Unions the overlapping shapes of one fill-color group so the cutter traces each merged
 /// outline once. Groups of a single shape are returned unchanged.
 fn weld_group(members: &[&Object], tolerance: f64) -> Vec<BezPath> {
     let shapes: Vec<BezPath> = members.iter().map(|o| ops::combine(&o.cut_paths())).filter(|p| !p.elements().is_empty()).collect();
@@ -732,7 +732,6 @@ impl MockSendPanel {
         } else {
             self.action_groups_ui(ui, editor);
         }
-        ui.weak("Tick Pause after on a group to stop between sheets of cardstock.");
         self.condition_ui(ui);
         self.navigation(ui, true, true);
     }
@@ -786,7 +785,7 @@ impl MockSendPanel {
                     ui.horizontal_wrapped(|ui| {
                         if mode == Mode::Fill && color.is_some() {
                             ui.checkbox(&mut settings.auto_weld, "Auto-Weld")
-                                .on_hover_text("Merge overlapping pieces of this colour into one outline before cutting");
+                                .on_hover_text("Merge overlapping pieces of this color into one outline before cutting");
                         }
                         ui.checkbox(&mut settings.pause_after, "Pause after")
                             .on_hover_text("Stop here so you can load the next sheet of cardstock");
@@ -1173,7 +1172,7 @@ mod tests {
         assert!(sim.errors.is_empty());
         assert_eq!(sim.strokes.len(), 3, "blue cuts twice (2 passes) and the welded red once");
 
-        // Auto-weld never merges separate pieces that do not touch, and only applies by fill colour.
+        // Auto-weld never merges separate pieces that do not touch, and only applies by fill color.
         panel.groups.insert((Mode::Fill, blue.to_hex()), GroupSettings { auto_weld: true, ..GroupSettings::default() });
         assert_eq!(panel.build_stages(&editor)[0].paths.len(), 1);
         panel.mode = Mode::Line;
