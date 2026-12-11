@@ -3,6 +3,8 @@
 use std::fmt::Write as _;
 
 use ss_doc::{Document, Object, ObjectKind, Page, Rgba};
+
+use crate::bounds::ExportBounds;
 use ss_geom::{Affine, BezPath, FillRule, PathEl, Point};
 
 /// Group name for objects whose layer no longer exists in the document.
@@ -305,14 +307,24 @@ fn gradient_defs(doc: &Document, s: &mut String) -> std::collections::HashMap<ss
 /// background) are embedded as `<image>`; registration marks, when enabled, are drawn as filled
 /// black shapes so the sheet can be printed elsewhere.
 pub fn export(doc: &Document) -> String {
-    let (w, h) = (doc.page.width_mm, doc.page.height_mm);
+    export_with(doc, ExportBounds::MatPage)
+}
+
+/// Like [`export`], but `bounds` picks the `viewBox`: [`ExportBounds::AllObjects`] widens it so
+/// pieces parked off the mat are not clipped. Coordinates stay in page millimeters, so the
+/// `viewBox` origin can be negative.
+pub fn export_with(doc: &Document, bounds: ExportBounds) -> String {
+    let view = bounds.rect(doc);
+    let (w, h) = (view.width(), view.height());
     let mut s = String::new();
     let _ = writeln!(s, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
     let _ = writeln!(
         s,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}mm" height="{}mm" viewBox="0 0 {} {}">"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}mm" height="{}mm" viewBox="{} {} {} {}">"#,
         fmt_num(w),
         fmt_num(h),
+        fmt_num(view.x0),
+        fmt_num(view.y0),
         fmt_num(w),
         fmt_num(h)
     );
@@ -508,6 +520,24 @@ mod tests {
         let svg = export(&doc);
         assert!(svg.contains(r##"data-name="A" d="M0 0 L10 0 L10 10 L0 10 Z" fill="#ff0000""##), "{svg}");
         assert!(svg.contains(r##"data-name="B""##) && svg.contains(r##"fill="#0000ff""##));
+    }
+
+    #[test]
+    fn all_objects_bounds_widen_the_view_box_to_off_mat_pieces() {
+        let mut doc = Document::default();
+        let l = doc.default_layer();
+        let page_w = doc.page.width_mm;
+        doc.objects.push(Object::path("Off mat", l, ss_geom::Rect::new(page_w + 10.0, 20.0, page_w + 50.0, 60.0).to_path(0.0)));
+        doc.objects.push(Object::path("Left", l, ss_geom::Rect::new(-20.0, 20.0, -10.0, 30.0).to_path(0.0)));
+
+        let mat = export(&doc);
+        assert!(mat.contains(&format!(r#"viewBox="0 0 {} {}""#, fmt_num(page_w), fmt_num(doc.page.height_mm))), "{mat}");
+
+        let all = export_with(&doc, ExportBounds::all_objects());
+        let expect = format!(r#"viewBox="-25 0 {} {}""#, fmt_num(page_w + 55.0 + 25.0), fmt_num(doc.page.height_mm));
+        assert!(all.contains(&expect), "{all}");
+        assert!(all.contains(&format!(r#"width="{}mm""#, fmt_num(page_w + 80.0))), "the physical size follows the view box");
+        assert!(all.contains("Off mat"), "the off-mat piece is still exported");
     }
 
     #[test]

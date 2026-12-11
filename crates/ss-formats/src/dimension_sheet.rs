@@ -8,14 +8,23 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use ss_doc::{Document, Layer, LayerId, Object, ObjectId, ObjectKind, Rgba, Style, TextData};
+use ss_doc::{CutAction, Document, Layer, LayerId, Object, ObjectId, ObjectKind, Rgba, Style, TextData};
 use ss_geom::{Affine, BezPath, Rect, Shape as _};
 use ss_text::{FontLibrary, TextError};
 
 use crate::raster::{self, Backdrop, RasterError, RasterImage, RasterOptions};
 
 const MM_PER_INCH: f64 = 25.4;
-pub const DEFAULT_ROUNDING_STEP_IN: f64 = 0.05;
+/// Sizes snap to quarter inches unless the caller picks a finer step.
+pub const DEFAULT_ROUNDING_STEP_IN: f64 = 0.25;
+/// Pieces whose longest side is under this many inches (pattern dots, specks) are not listed.
+pub const DEFAULT_MIN_PIECE_IN: f64 = 0.5;
+/// Outline drawn around white pieces so they do not vanish on the white sheet.
+const OUTLINE_COLOR: Rgba = Rgba::rgb(0x33, 0x33, 0x33);
+const OUTLINE_PX: f64 = 1.75;
+/// Channel value from which a fill counts as white, and from which a stroke counts as too pale to see.
+const WHITE_FILL_MIN: u8 = 235;
+const PALE_STROKE_MIN: u8 = 200;
 pub const DEFAULT_REPEAT_TOLERANCE_IN: f64 = 0.05;
 /// Noun in `ALL 4 PIECES` when the user supplies none.
 pub const DEFAULT_GROUP_NOUN: &str = "PIECES";
@@ -48,6 +57,14 @@ pub struct SheetOptions {
     pub exclude_objects: Vec<ObjectId>,
     /// Plain sans-serif; falls back to any installed sans face.
     pub font_family: String,
+    /// Skip pieces whose longest side is shorter than this many inches. Degenerate pieces that
+    /// round to `0"X0"` are always skipped. Pieces named in `only_objects` are exempt from this.
+    pub min_piece_in: f64,
+    /// Measure placed pictures too. Off by default: reference screenshots parked in a design are
+    /// not cut pieces.
+    pub include_images: bool,
+    /// When set, only these objects are measured (the canvas selection).
+    pub only_objects: Option<Vec<ObjectId>>,
 }
 
 impl Default for SheetOptions {
@@ -60,6 +77,9 @@ impl Default for SheetOptions {
             exclude_layers: Vec::new(),
             exclude_objects: Vec::new(),
             font_family: "Arial".into(),
+            min_piece_in: DEFAULT_MIN_PIECE_IN,
+            include_images: false,
+            only_objects: None,
         }
     }
 }
@@ -117,17 +137,36 @@ fn parts(o: &Object) -> usize {
     }
 }
 
+/// A placed picture: an image object, or the uncut picture-filled frame that `.studio3` files
+/// use for a placed (untiled) image. Tiled pattern fills on cut pieces are paper, not pictures.
+pub fn is_placed_picture(o: &Object) -> bool {
+    match &o.kind {
+        ObjectKind::Image(_) => true,
+        ObjectKind::Path { .. } => o.cut == CutAction::NoCut && o.style.fill_pattern.is_some(),
+        _ => false,
+    }
+}
+
 /// Top-level groups, compound paths and shapes that are visible, not excluded and have geometry.
-/// Placed pictures and `Document.background` are not elements.
+/// `Document.background` is never an element, and placed pictures only when
+/// [`SheetOptions::include_images`] is set. Pieces that round to `0"X0"`, or are shorter than
+/// [`SheetOptions::min_piece_in`], are left out.
 pub fn collect_elements(doc: &Document, opts: &SheetOptions) -> Vec<Element> {
     let skip_layers: HashSet<LayerId> = opts.exclude_layers.iter().copied().collect();
     let skip_objects: HashSet<ObjectId> = opts.exclude_objects.iter().copied().collect();
+    let only: Option<HashSet<ObjectId>> = opts.only_objects.as_ref().map(|v| v.iter().copied().collect());
+    let min_mm = if opts.min_piece_in.is_finite() { opts.min_piece_in.max(0.0) * MM_PER_INCH } else { 0.0 };
+    let step = opts.step();
     doc.visible_objects()
-        .filter(|o| !skip_layers.contains(&o.layer) && !skip_objects.contains(&o.id) && !matches!(o.kind, ObjectKind::Image(_)))
+        .filter(|o| !skip_layers.contains(&o.layer) && !skip_objects.contains(&o.id))
+        .filter(|o| only.as_ref().is_none_or(|s| s.contains(&o.id)))
+        .filter(|o| opts.include_images || !is_placed_picture(o))
         .filter_map(|o| {
-            let paths = o.cut_paths();
+            let paths = if opts.include_images { o.page_paths() } else { o.cut_paths() };
             let bounds = ss_geom::ops::bounds(&paths)?;
-            (bounds.width() > 0.0 || bounds.height() > 0.0).then(|| Element {
+            let degenerate = format_inches(bounds.width(), step) == "0" && format_inches(bounds.height(), step) == "0";
+            let speck = only.is_none() && bounds.width().max(bounds.height()) < min_mm;
+            (!degenerate && !speck && (bounds.width() > 0.0 || bounds.height() > 0.0)).then(|| Element {
                 id: o.id,
                 name: o.name.clone(),
                 layer: o.layer,
@@ -347,10 +386,44 @@ pub fn build_sheet(doc: &Document, opts: &SheetOptions, fonts: &FontLibrary) -> 
     Ok(Sheet { document: out, items })
 }
 
-/// Draws the sheet on white at `dpi`.
+fn is_white(c: Rgba) -> bool {
+    c.a > 0 && c.r >= WHITE_FILL_MIN && c.g >= WHITE_FILL_MIN && c.b >= WHITE_FILL_MIN
+}
+
+fn is_pale(c: Rgba) -> bool {
+    c.r >= PALE_STROKE_MIN && c.g >= PALE_STROKE_MIN && c.b >= PALE_STROKE_MIN
+}
+
+/// Gives every white (or near-white) solid shape without a visible stroke a dark outline of
+/// `OUTLINE_PX` pixels at `dpi`, so white cardstock pieces show on the white sheet.
+pub fn outline_white_pieces(doc: &mut Document, dpi: f64) {
+    fn walk(o: &mut Object, width_mm: f64) {
+        match &mut o.kind {
+            ObjectKind::Group { children } => children.iter_mut().for_each(|c| walk(c, width_mm)),
+            ObjectKind::Path { .. } => {
+                let st = &mut o.style;
+                let white = st.fill.is_some_and(is_white) && st.fill_gradient.is_none() && st.fill_pattern.is_none();
+                if white && (st.stroke.a == 0 || is_pale(st.stroke)) {
+                    st.stroke = OUTLINE_COLOR;
+                    st.stroke_width_mm = st.stroke_width_mm.max(width_mm);
+                }
+            }
+            _ => {}
+        }
+    }
+    let width_mm = OUTLINE_PX / (dpi / MM_PER_INCH);
+    doc.objects.iter_mut().for_each(|o| walk(o, width_mm));
+}
+
+/// Draws the sheet on white at `dpi`. Hairline cut paths are drawn at least
+/// [`raster::MIN_STROKE_PX`] wide and white pieces get a dark outline.
 pub fn render_sheet(doc: &Document, opts: &SheetOptions, fonts: &FontLibrary, dpi: f64) -> Result<RasterImage, SheetError> {
-    let sheet = build_sheet(doc, opts, fonts)?;
-    Ok(raster::render_document(&sheet.document, &RasterOptions { dpi, backdrop: Backdrop::White, include_background: false })?)
+    let mut sheet = build_sheet(doc, opts, fonts)?;
+    if dpi.is_finite() && dpi > 0.0 {
+        outline_white_pieces(&mut sheet.document, dpi);
+    }
+    let raster_opts = RasterOptions { dpi, backdrop: Backdrop::White, include_background: false, ..RasterOptions::default() };
+    Ok(raster::render_document(&sheet.document, &raster_opts)?)
 }
 
 /// Renders the sheet and writes it as `.jpg` or `.png` (by extension).
@@ -563,5 +636,209 @@ mod tests {
             assert!(std::fs::metadata(dir.join(name)).unwrap().len() > 500, "{name}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn default_rounding_is_a_quarter_inch_and_finer_steps_are_optional() {
+        assert_eq!(DEFAULT_ROUNDING_STEP_IN, 0.25);
+        assert_eq!(SheetOptions::default().rounding_step_in, 0.25);
+        let mm = |inches: f64| inches * MM_PER_INCH;
+        let q = DEFAULT_ROUNDING_STEP_IN;
+        assert_eq!(format_inches(mm(1.35), q), "1.25");
+        assert_eq!(format_inches(mm(5.73), q), "5.75");
+        assert_eq!(format_inches(mm(10.85), q), "10.75");
+        assert_eq!(format_inches(mm(4.52), q), "4.5");
+        assert_eq!(dimension_label(mm(4.98), mm(5.7), q), "5\"X5.75\"");
+        assert_eq!(format_inches(mm(1.35), 0.1), "1.4");
+        assert_eq!(format_inches(mm(1.35), 0.05), "1.35");
+    }
+
+    #[test]
+    fn sheet_labels_use_quarter_inches_by_default() {
+        let mut doc = Document::default();
+        let l = doc.default_layer();
+        piece(&mut doc, l, "Odd", (10.85, 5.73), (0.0, 0.0), Rgba::rgb(10, 100, 200));
+        let sheet = build_sheet(&doc, &SheetOptions::default(), &fonts()).unwrap();
+        assert_eq!(sheet.items[0].label, "10.75\"X5.75\"");
+    }
+
+    #[test]
+    fn degenerate_and_tiny_pieces_are_skipped_but_real_ones_and_lines_stay() {
+        let mut doc = kit();
+        let l = doc.default_layer();
+        let all = collect_elements(&doc, &SheetOptions::default()).len();
+        // A point-sized path, a 0.3" pattern dot and a 0.45" speck.
+        let mut dot = Object::path("Point", l, {
+            let mut p = BezPath::new();
+            p.move_to((5.0, 5.0));
+            p.line_to((5.0, 5.0));
+            p
+        });
+        dot.style = Style::paper(Rgba::BLACK);
+        doc.objects.push(dot);
+        piece(&mut doc, l, "Dot", (0.3, 0.3), (9.0, 9.0), Rgba::BLACK);
+        piece(&mut doc, l, "Speck", (0.45, 0.2), (9.0, 9.5), Rgba::BLACK);
+        let opts = SheetOptions::default();
+        assert_eq!(collect_elements(&doc, &opts).len(), all, "specks and degenerate paths never reach the sheet");
+
+        // Turning the filter off still drops the degenerate path (it rounds to 0"X0"), keeps the dots.
+        let no_min = SheetOptions { min_piece_in: 0.0, ..SheetOptions::default() };
+        let names: Vec<String> = collect_elements(&doc, &no_min).into_iter().map(|e| e.name).collect();
+        assert!(!names.contains(&"Point".to_string()));
+        assert!(names.contains(&"Dot".to_string()) && names.contains(&"Speck".to_string()), "{names:?}");
+
+        // A raised threshold removes small real pieces too.
+        let big_only = SheetOptions { min_piece_in: 5.0, ..SheetOptions::default() };
+        assert!(collect_elements(&doc, &big_only).iter().all(|e| e.width_mm().max(e.height_mm()) >= 5.0 * MM_PER_INCH - 1e-6));
+        // A long thin line is not a speck.
+        let mut line = Object::path("Line", l, {
+            let mut p = BezPath::new();
+            p.move_to((0.0, 0.0));
+            p.line_to((100.0, 0.0));
+            p
+        });
+        line.style = Style::default();
+        doc.objects.push(line);
+        assert!(collect_elements(&doc, &opts).iter().any(|e| e.name == "Line"));
+    }
+
+    fn picture(doc: &mut Document, layer: LayerId) -> ObjectId {
+        use image::ImageEncoder as _;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
+        let img = ss_doc::ImageData::from_png(png, Rect::new(0.0, 0.0, 120.0, 90.0)).unwrap();
+        let o = Object::image("Screenshot", layer, img);
+        let id = o.id;
+        doc.objects.push(o);
+        id
+    }
+
+    #[test]
+    fn placed_images_are_excluded_unless_asked_for() {
+        let mut doc = kit();
+        let l = doc.default_layer();
+        let shot = picture(&mut doc, l);
+        let base = collect_elements(&doc, &SheetOptions::default());
+        assert!(base.iter().all(|e| e.id != shot));
+        let with = collect_elements(&doc, &SheetOptions { include_images: true, ..SheetOptions::default() });
+        assert_eq!(with.len(), base.len() + 1);
+        assert!(with.iter().any(|e| e.id == shot));
+        assert!(!SheetOptions::default().include_images);
+    }
+
+    #[test]
+    fn picture_filled_frames_without_a_cut_count_as_placed_images() {
+        let mut doc = kit();
+        let l = doc.default_layer();
+        let tile = ss_doc::PatternFill {
+            id: "tile".into(),
+            encoded: Vec::new().into(),
+            width_px: 1,
+            height_px: 1,
+            tile_width_mm: 10.0,
+            tile_height_mm: 10.0,
+            transform: None,
+        };
+        let frame = piece(&mut doc, l, "Screenshot frame", (13.25, 7.5), (0.0, 20.0), Rgba::BLACK);
+        let paper = piece(&mut doc, l, "Patterned paper", (3.0, 3.0), (0.0, 30.0), Rgba::BLACK);
+        for id in [frame, paper] {
+            doc.find_mut(id).unwrap().style.fill_pattern = Some(Box::new(tile.clone()));
+        }
+        doc.find_mut(frame).unwrap().cut = CutAction::NoCut;
+        let names = |opts: &SheetOptions| collect_elements(&doc, opts).into_iter().map(|e| e.name).collect::<Vec<_>>();
+        let by_default = names(&SheetOptions::default());
+        assert!(!by_default.contains(&"Screenshot frame".to_string()), "{by_default:?}");
+        assert!(by_default.contains(&"Patterned paper".to_string()), "a tiled fill on a cut piece is paper");
+        assert!(names(&SheetOptions { include_images: true, ..SheetOptions::default() }).contains(&"Screenshot frame".to_string()));
+    }
+
+    #[test]
+    fn selection_only_measures_just_the_selected_objects() {
+        let mut doc = Document::default();
+        let l = doc.default_layer();
+        let a = piece(&mut doc, l, "A", (3.0, 3.0), (0.0, 0.0), Rgba::rgb(200, 0, 0));
+        let b = piece(&mut doc, l, "B", (4.0, 2.0), (4.0, 0.0), Rgba::rgb(0, 200, 0));
+        piece(&mut doc, l, "C", (6.0, 6.0), (0.0, 4.0), Rgba::rgb(0, 0, 200));
+        let opts = SheetOptions { only_objects: Some(vec![a, b]), ..SheetOptions::default() };
+        let ids: Vec<_> = collect_elements(&doc, &opts).into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![a, b]);
+        let sheet = build_sheet(&doc, &opts, &fonts()).unwrap();
+        assert_eq!(sheet.items.len(), 2);
+        // An explicit selection overrides the minimum size, so a small selected piece is kept.
+        let small = piece(&mut doc, l, "Small", (0.3, 0.3), (9.0, 9.0), Rgba::BLACK);
+        let picked = SheetOptions { only_objects: Some(vec![small]), ..SheetOptions::default() };
+        assert_eq!(collect_elements(&doc, &picked).len(), 1);
+    }
+
+    /// Count of non-white pixels in the image.
+    fn ink(img: &RasterImage) -> usize {
+        img.rgba.as_chunks::<4>().0.iter().filter(|p| p[..3] != [255, 255, 255]).count()
+    }
+
+    #[test]
+    fn white_pieces_get_a_dark_outline_on_the_sheet() {
+        let mut doc = Document::default();
+        let l = doc.default_layer();
+        let id = piece(&mut doc, l, "Cardstock", (4.0, 4.0), (0.0, 0.0), Rgba::rgb(255, 255, 255));
+        doc.find_mut(id).unwrap().style = Style { stroke: Rgba::TRANSPARENT, stroke_width_mm: 0.0, fill: Some(Rgba::rgb(255, 255, 255)), ..Style::default() };
+        let sheet = build_sheet(&doc, &SheetOptions::default(), &fonts()).unwrap();
+        let plain = raster::render_document(&sheet.document, &RasterOptions { dpi: 100.0, include_background: false, ..RasterOptions::default() }).unwrap();
+        let rendered = render_sheet(&doc, &SheetOptions::default(), &fonts(), 100.0).unwrap();
+        let outline_only = ink(&rendered) - ink(&plain);
+        assert!(outline_only > 300, "the 4-inch piece gets a visible outline, got {outline_only} px");
+
+        // The outline sits on the piece boundary and is dark.
+        let piece_rect = sheet.items[0].pieces[0];
+        let s = 100.0 / 25.4;
+        let top_edge = rendered.pixel(((piece_rect.x0 + piece_rect.width() / 2.0) * s) as u32, (piece_rect.y0 * s) as u32);
+        assert!(top_edge[0] < 150 && top_edge[1] < 150, "{top_edge:?}");
+        let inside = rendered.pixel(((piece_rect.x0 + piece_rect.width() / 2.0) * s) as u32, ((piece_rect.y0 + piece_rect.height() / 2.0) * s) as u32);
+        assert_eq!(inside, [255, 255, 255, 255], "the white fill stays white");
+    }
+
+    #[test]
+    fn colored_and_dark_stroked_pieces_keep_their_own_styles() {
+        let mut doc = Document::default();
+        let l = doc.default_layer();
+        let colored = piece(&mut doc, l, "Colored", (2.0, 2.0), (0.0, 0.0), Rgba::rgb(240, 240, 100));
+        let mut navy = Style::paper(Rgba::rgb(255, 255, 255));
+        navy.stroke = Rgba::rgb(0, 0, 128);
+        navy.stroke_width_mm = 0.8;
+        let outlined = piece(&mut doc, l, "Navy", (2.0, 2.0), (3.0, 0.0), Rgba::rgb(255, 255, 255));
+        doc.find_mut(outlined).unwrap().style = navy;
+        let before = doc.clone();
+        outline_white_pieces(&mut doc, 150.0);
+        assert_eq!(doc.find(colored).unwrap().style, before.find(colored).unwrap().style);
+        assert_eq!(doc.find(outlined).unwrap().style.stroke, Rgba::rgb(0, 0, 128));
+
+        let mut white = Document::default();
+        let wl = white.default_layer();
+        let id = piece(&mut white, wl, "W", (2.0, 2.0), (0.0, 0.0), Rgba::rgb(238, 240, 255));
+        white.find_mut(id).unwrap().style.stroke = Rgba::rgb(250, 250, 250);
+        outline_white_pieces(&mut white, 150.0);
+        let st = &white.find(id).unwrap().style;
+        assert_eq!(st.stroke, OUTLINE_COLOR, "a near-white stroke is replaced");
+        assert!((st.stroke_width_mm - OUTLINE_PX * 25.4 / 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hairline_cut_paths_show_on_the_sheet() {
+        let mut doc = Document::default();
+        let l = doc.default_layer();
+        let mut o = Object::path("Cut only", l, Rect::new(0.0, 0.0, 80.0, 60.0).to_path(0.0));
+        o.style = Style { stroke: Rgba::rgb(224, 0, 0), stroke_width_mm: 0.0, fill: None, ..Style::default() };
+        doc.objects.push(o);
+        let opts = SheetOptions::default();
+        let sheet = build_sheet(&doc, &opts, &fonts()).unwrap();
+        let rendered = render_sheet(&doc, &opts, &fonts(), 100.0).unwrap();
+        let no_art = {
+            let mut s = sheet.document.clone();
+            s.objects.retain(|o| o.name.starts_with("Label"));
+            raster::render_document(&s, &RasterOptions { dpi: 100.0, ..RasterOptions::default() }).unwrap()
+        };
+        assert!(ink(&rendered) > ink(&no_art) + 200, "the hairline outline is drawn");
+        let r = sheet.items[0].pieces[0];
+        let s = 100.0 / 25.4;
+        let edge = rendered.pixel(((r.x0 + r.width() / 2.0) * s) as u32, (r.y0 * s) as u32);
+        assert!(edge[1] < 200 && edge[0] > 150, "a red cut line on the piece edge: {edge:?}");
     }
 }

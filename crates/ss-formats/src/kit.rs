@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use ss_doc::Document;
 use ss_text::FontLibrary;
 
+use crate::bounds::ExportBounds;
 use crate::dimension_sheet::{self, SheetError, SheetOptions};
 use crate::raster::{self, Backdrop, DEFAULT_DPI, DEFAULT_JPEG_QUALITY, RasterError, RasterOptions, write_atomic};
 use crate::svg;
@@ -16,6 +17,16 @@ pub enum KitKind {
     Kit,
     /// `_Paper.svg` and `_Paper.jpg`.
     Paper,
+}
+
+impl ExportBounds {
+    /// A kit shows every piece, including those parked off the mat; a paper pack is the mat.
+    pub fn default_for(kind: KitKind) -> Self {
+        match kind {
+            KitKind::Kit => Self::all_objects(),
+            KitKind::Paper => Self::MatPage,
+        }
+    }
 }
 
 impl KitKind {
@@ -44,6 +55,8 @@ pub struct KitOptions {
     pub dpi: f64,
     pub jpeg_quality: u8,
     pub sheet: SheetOptions,
+    /// Area covered by the SVG and the preview JPEG.
+    pub bounds: ExportBounds,
 }
 
 impl KitOptions {
@@ -54,6 +67,7 @@ impl KitOptions {
             dpi: DEFAULT_DPI,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             sheet: SheetOptions { group_repeats: true, ..SheetOptions::default() },
+            bounds: ExportBounds::default_for(kind),
         }
     }
 }
@@ -80,9 +94,9 @@ pub fn file_names(name: &str, kind: KitKind) -> Vec<String> {
 /// A [`KitKind::Kit`] needs `fonts` for the dimension labels.
 pub fn export_kit(doc: &Document, out_dir: &Path, opts: &KitOptions, fonts: Option<&FontLibrary>) -> Result<Vec<PathBuf>, KitError> {
     let names = file_names(&opts.name, opts.kind);
-    let preview = raster::render_document(doc, &RasterOptions { dpi: opts.dpi, backdrop: Backdrop::White, include_background: true })?
+    let preview = raster::render_document(doc, &RasterOptions { dpi: opts.dpi, backdrop: Backdrop::White, include_background: true, bounds: opts.bounds, ..RasterOptions::default() })?
         .encode_jpeg(opts.jpeg_quality)?;
-    let mut files = vec![(names[0].clone(), svg::export(doc).into_bytes()), (names[1].clone(), preview)];
+    let mut files = vec![(names[0].clone(), svg::export_with(doc, opts.bounds).into_bytes()), (names[1].clone(), preview)];
     if opts.kind == KitKind::Kit {
         let empty;
         let fonts = match fonts {
@@ -184,5 +198,45 @@ mod tests {
         opts.dpi = 0.0;
         assert!(matches!(export_kit(&doc(), &dir, &opts, Some(&fonts())), Err(KitError::Raster(RasterError::InvalidDpi))));
         assert!(!dir.exists());
+    }
+    #[test]
+    fn kit_exports_every_off_mat_piece_while_paper_keeps_the_mat() {
+        assert_eq!(KitOptions::new("A", KitKind::Kit).bounds, ExportBounds::all_objects());
+        assert_eq!(KitOptions::new("A", KitKind::Paper).bounds, ExportBounds::MatPage);
+
+        let mut doc = doc();
+        let l = doc.default_layer();
+        let page = doc.page.rect();
+        // A blue piece parked right of the 12x12 mat, like the other colors in a real kit.
+        let mut off = Object::path("Parked", l, Rect::new(page.x1 + 30.0, 40.0, page.x1 + 90.0, 100.0).to_path(0.0));
+        off.style = Style::paper(Rgba::rgb(0, 0, 255));
+        doc.objects.push(off);
+
+        let dir = temp("bounds");
+        let mut kit = KitOptions::new("Fox", KitKind::Kit);
+        kit.dpi = 40.0;
+        let files = export_kit(&doc, &dir.join("kit"), &kit, Some(&fonts())).unwrap();
+        let svg = std::fs::read_to_string(&files[0]).unwrap();
+        let view_w = page.x1 + 95.0;
+        assert!(svg.contains(&format!(r#"viewBox="0 0 {} "#, crate::svg::fmt_num(view_w))), "{}", &svg[..300]);
+        let jpg = image::load_from_memory(&std::fs::read(&files[1]).unwrap()).unwrap().to_rgb8();
+        assert_eq!(jpg.width(), (view_w * 40.0 / 25.4).round() as u32, "the preview is as wide as the expanded view");
+        let s = 40.0 / 25.4;
+        let p = jpg.get_pixel(((page.x1 + 60.0) * s) as u32, (70.0 * s) as u32);
+        assert!(p[2] > 200 && p[0] < 60, "the parked piece is in the picture: {p:?}");
+
+        let mut paper = KitOptions::new("Fox", KitKind::Paper);
+        paper.dpi = 40.0;
+        let files = export_kit(&doc, &dir.join("paper"), &paper, None).unwrap();
+        let svg = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(svg.contains(&format!(r#"viewBox="0 0 {} {}""#, crate::svg::fmt_num(page.x1), crate::svg::fmt_num(page.y1))));
+        let jpg = image::load_from_memory(&std::fs::read(&files[1]).unwrap()).unwrap().to_rgb8();
+        assert_eq!(jpg.width(), (page.x1 * s).round() as u32);
+
+        // The user can still pick the mat for a kit.
+        kit.bounds = ExportBounds::MatPage;
+        let files = export_kit(&doc, &dir.join("mat"), &kit, Some(&fonts())).unwrap();
+        assert!(std::fs::read_to_string(&files[0]).unwrap().contains(&format!(r#"viewBox="0 0 {} {}""#, crate::svg::fmt_num(page.x1), crate::svg::fmt_num(page.y1))));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

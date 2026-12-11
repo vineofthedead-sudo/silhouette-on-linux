@@ -516,7 +516,10 @@ impl StudioApp {
             Action::ExportDxf => self.export("dxf", "DXF"),
             Action::ExportCraft => self.export("craft", "Craft project"),
             Action::ExportImage => self.export_dialog = Some(ExportDialog::Image(ImageDialog::default())),
-            Action::ExportSheet => self.export_dialog = Some(ExportDialog::Sheet(SheetDialog::new(&self.ws.tab().editor.doc))),
+            Action::ExportSheet => self.export_dialog = Some(ExportDialog::Sheet({
+                let editor = &self.ws.tab().editor;
+                Box::new(SheetDialog::new(&editor.doc, &editor.selection))
+            })),
             Action::ExportKit => self.export_dialog = Some(ExportDialog::Kit(KitDialog::new(self.ws.tab().stem()))),
             Action::PlaceImage => self.place_image(),
             Action::SetBackground => {
@@ -1007,19 +1010,8 @@ impl StudioApp {
         let tool = self.tool_state.active();
         let mut save_settings = false;
         if let Some(panel) = self.shell.active_panel {
-            let mut close = false;
-            egui::Panel::right("drawer").resizable(false).exact_size(300.0).show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.heading(panel.label());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("×").on_hover_text("Close").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let close = show_drawer(ui, panel.label(), |ui| {
+                {
                     let DocumentTab { editor, active_layer, .. } = self.ws.tab_mut();
                     let layer = *active_layer;
                     match panel {
@@ -1060,7 +1052,7 @@ impl StudioApp {
                             _ => {}
                         },
                     }
-                });
+                }
             });
             if close {
                 self.shell.close_panel();
@@ -1425,6 +1417,34 @@ impl eframe::App for StudioApp {
     fn on_exit(&mut self) {
         self.save_settings();
     }
+}
+
+/// Width a right-hand drawer opens at, and the narrowest it can be dragged to. Every drawer's
+/// rows must fit inside the minimum.
+pub(crate) const DRAWER_DEFAULT_WIDTH: f32 = 310.0;
+pub(crate) const DRAWER_MIN_WIDTH: f32 = 290.0;
+
+/// The right-hand drawer: a resizable side panel with a title row, a close button and a scroll
+/// area whose content is held to the width the panel gives it. Returns whether Close was clicked.
+pub(crate) fn show_drawer(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) -> bool {
+    let mut close = false;
+    egui::Panel::right("drawer").resizable(true).default_size(DRAWER_DEFAULT_WIDTH).min_size(DRAWER_MIN_WIDTH).max_size(560.0).show(ui, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.heading(title);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("×").on_hover_text("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
+            add_contents(ui);
+        });
+    });
+    close
 }
 
 #[cfg(test)]

@@ -14,12 +14,19 @@ use ss_doc::{Document, GradientFill, ImageData, Object, ObjectKind, PatternFill,
 use ss_geom::{Affine, BezPath, PathEl, Rect};
 use tiny_skia as sk;
 
+use crate::bounds::ExportBounds;
+
 pub const DEFAULT_DPI: f64 = 150.0;
 pub const DEFAULT_JPEG_QUALITY: u8 = 92;
 pub const MIN_DPI: f64 = 10.0;
 pub const MAX_DPI: f64 = 1200.0;
 /// Largest image the renderer will allocate (RGBA, 4 bytes per pixel).
 pub const MAX_PIXELS: u64 = 100_000_000;
+/// Thinnest line the renderer draws, in output pixels. Real files keep cut lines as hairlines
+/// (width 0) that would otherwise disappear.
+pub const MIN_STROKE_PX: f64 = 1.5;
+/// Color of a path that has neither a fill nor a stroke, so a cut-only path still shows.
+const CUT_LINE_COLOR: Rgba = Rgba::rgb(224, 0, 0);
 const MM_PER_INCH: f64 = 25.4;
 
 #[derive(Debug, thiserror::Error)]
@@ -76,11 +83,15 @@ pub struct RasterOptions {
     pub backdrop: Backdrop,
     /// Draw `Document.background` under the artwork.
     pub include_background: bool,
+    /// Which part of the design plane is drawn.
+    pub bounds: ExportBounds,
+    /// Strokes (and unfilled, unstroked paths) are drawn at least this wide, in output pixels.
+    pub min_stroke_px: f64,
 }
 
 impl Default for RasterOptions {
     fn default() -> Self {
-        Self { dpi: DEFAULT_DPI, backdrop: Backdrop::White, include_background: true }
+        Self { dpi: DEFAULT_DPI, backdrop: Backdrop::White, include_background: true, bounds: ExportBounds::MatPage, min_stroke_px: MIN_STROKE_PX }
     }
 }
 
@@ -143,11 +154,16 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Pixel size of `doc`'s page at `dpi`.
 pub fn pixel_size(doc: &Document, dpi: f64) -> Result<(u32, u32), RasterError> {
+    pixel_size_of(doc.page.rect(), dpi)
+}
+
+/// Pixel size of the millimeter rectangle `area` at `dpi`.
+pub fn pixel_size_of(area: Rect, dpi: f64) -> Result<(u32, u32), RasterError> {
     if !(MIN_DPI..=MAX_DPI).contains(&dpi) {
         return Err(RasterError::InvalidDpi);
     }
     let scale = dpi / MM_PER_INCH;
-    let (w, h) = ((doc.page.width_mm * scale).round(), (doc.page.height_mm * scale).round());
+    let (w, h) = ((area.width() * scale).round(), (area.height() * scale).round());
     if !(w >= 1.0 && h >= 1.0) {
         return Err(RasterError::EmptyPage);
     }
@@ -159,13 +175,16 @@ pub fn pixel_size(doc: &Document, dpi: f64) -> Result<(u32, u32), RasterError> {
 
 /// Renders the visible artwork of `doc`.
 pub fn render_document(doc: &Document, opts: &RasterOptions) -> Result<RasterImage, RasterError> {
-    let (w, h) = pixel_size(doc, opts.dpi)?;
+    let area = opts.bounds.rect(doc);
+    let (w, h) = pixel_size_of(area, opts.dpi)?;
     let mut pixmap = sk::Pixmap::new(w, h).ok_or(RasterError::TooLarge(u64::from(w), u64::from(h)))?;
     pixmap.fill(match opts.backdrop {
         Backdrop::White => sk::Color::WHITE,
         Backdrop::Transparent => sk::Color::TRANSPARENT,
     });
-    let mut r = Renderer { pixmap, scale: opts.dpi / MM_PER_INCH };
+    let scale = opts.dpi / MM_PER_INCH;
+    let min_stroke_mm = if opts.min_stroke_px.is_finite() { opts.min_stroke_px.max(0.0) / scale } else { 0.0 };
+    let mut r = Renderer { pixmap, scale, view: Affine::scale(scale) * Affine::translate((-area.x0, -area.y0)), min_stroke_mm };
     if opts.include_background
         && let Some(bg) = &doc.background
     {
@@ -196,6 +215,9 @@ struct Renderer {
     pixmap: sk::Pixmap,
     /// Pixels per millimeter.
     scale: f64,
+    /// Page millimeters to pixels: scale, and shift so the exported area starts at the corner.
+    view: Affine,
+    min_stroke_mm: f64,
 }
 
 fn ts(a: Affine) -> sk::Transform {
@@ -266,11 +288,13 @@ impl Renderer {
     /// (needed by pattern fills, which are anchored to the object).
     fn shape(&mut self, o: &Object, page: &BezPath, m: Affine) {
         let Some(path) = sk_path(page) else { return };
-        let base = ts(Affine::scale(self.scale));
+        let base = ts(self.view);
         let rule = if o.fill_rule() == ss_geom::FillRule::EvenOdd { sk::FillRule::EvenOdd } else { sk::FillRule::Winding };
         let bbox = ss_geom::Shape::bounding_box(page);
 
         let pattern = o.style.fill_pattern.as_deref().and_then(|p| tile_pixmap(p).map(|t| (p, t)));
+        let gradient = if pattern.is_none() { o.style.fill_gradient.as_ref().and_then(|g| gradient_shader(g, bbox)) } else { None };
+        let filled = pattern.is_some() || gradient.is_some() || o.style.fill.is_some();
         if let Some((p, tile)) = &pattern {
             let (w, h) = (f64::from(p.width_px.max(1)), f64::from(p.height_px.max(1)));
             let map = m * match p.transform {
@@ -283,7 +307,7 @@ impl Renderer {
                 ..sk::Paint::default()
             };
             self.pixmap.fill_path(&path, &paint, rule, base, None);
-        } else if let Some(shader) = o.style.fill_gradient.as_ref().and_then(|g| gradient_shader(g, bbox)) {
+        } else if let Some(shader) = gradient {
             let paint = sk::Paint { shader, anti_alias: true, ..sk::Paint::default() };
             self.pixmap.fill_path(&path, &paint, rule, base, None);
         } else if let Some(fill) = o.style.fill {
@@ -293,10 +317,18 @@ impl Renderer {
         }
 
         let st = &o.style;
-        if st.stroke.a > 0 && st.stroke_width_mm > 0.0 {
+        let line_color = if st.stroke.a > 0 {
+            Some(st.stroke)
+        } else if !filled {
+            Some(CUT_LINE_COLOR)
+        } else {
+            None
+        };
+        if let Some(line_color) = line_color {
             let mut paint = sk::Paint { anti_alias: true, ..sk::Paint::default() };
-            paint.set_color(color(st.stroke));
-            let mut stroke = sk::Stroke { width: st.stroke_width_mm as f32, ..sk::Stroke::default() };
+            paint.set_color(color(line_color));
+            let width = st.stroke_width_mm.max(self.min_stroke_mm);
+            let mut stroke = sk::Stroke { width: width as f32, ..sk::Stroke::default() };
             if !st.dash_mm.is_empty() && st.dash_mm.iter().all(|d| d.is_finite() && *d > 0.0) {
                 let mut dashes: Vec<f32> = st.dash_mm.iter().map(|d| *d as f32).collect();
                 if dashes.len() % 2 == 1 {
@@ -339,7 +371,7 @@ impl Renderer {
             anti_alias: true,
             ..sk::Paint::default()
         };
-        let to_page = Affine::scale(self.scale) * m * Affine::translate((rect.x0, rect.y0)) * Affine::scale_non_uniform(rect.width() / fw, rect.height() / fh);
+        let to_page = self.view * m * Affine::translate((rect.x0, rect.y0)) * Affine::scale_non_uniform(rect.width() / fw, rect.height() / fh);
         self.pixmap.fill_rect(src_rect, &paint, ts(to_page), None);
     }
 }
@@ -623,5 +655,77 @@ mod tests {
         assert_eq!(&std::fs::read(dir.join("a.png")).unwrap()[1..4], b"PNG");
         assert!(matches!(export_image(&doc, &dir.join("a.gif"), &opts, 90), Err(RasterError::UnknownFormat)));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn hairline_cut_paths_stay_visible_at_the_minimum_stroke_width() {
+        let mut doc = doc_100mm();
+        let l = doc.default_layer();
+        let mut line = Object::path("Cut", l, {
+            let mut p = BezPath::new();
+            p.move_to((10.0, 25.0));
+            p.line_to((90.0, 25.0));
+            p
+        });
+        line.style = Style { stroke: Rgba::rgb(220, 0, 0), stroke_width_mm: 0.0, fill: None, ..Style::default() };
+        doc.objects.push(line);
+        let img = render_document(&doc, &RasterOptions::default()).unwrap();
+        let y = (25.0 * 150.0 / 25.4) as u32;
+        let x = (50.0 * 150.0 / 25.4) as u32;
+        let dark: Vec<u32> = (y.saturating_sub(4)..y + 4).filter(|&yy| img.pixel(x, yy)[1] < 200).collect();
+        assert!(!dark.is_empty(), "a 0 pt stroke still draws");
+        let covered: f64 = (y.saturating_sub(4)..y + 4).map(|yy| 1.0 - f64::from(img.pixel(x, yy)[1]) / 255.0).sum();
+        assert!(covered >= 1.2, "about 1.5 px of ink across the line, got {covered}");
+
+        // A larger minimum draws a wider line.
+        let bold = render_document(&doc, &RasterOptions { min_stroke_px: 4.0, ..RasterOptions::default() }).unwrap();
+        let bold_covered: f64 = (y.saturating_sub(6)..y + 6).map(|yy| 1.0 - f64::from(bold.pixel(x, yy)[1]) / 255.0).sum();
+        assert!(bold_covered > covered + 1.5, "{bold_covered} vs {covered}");
+    }
+
+    #[test]
+    fn paths_with_neither_fill_nor_stroke_are_drawn_as_cut_lines() {
+        let mut doc = doc_100mm();
+        let l = doc.default_layer();
+        let mut o = Object::path("Ghost", l, Rect::new(20.0, 10.0, 60.0, 40.0).to_path(0.0));
+        o.style = Style { stroke: Rgba::TRANSPARENT, stroke_width_mm: 0.0, fill: None, ..Style::default() };
+        doc.objects.push(o);
+        let img = render_document(&doc, &RasterOptions::default()).unwrap();
+        let non_white = img.rgba.as_chunks::<4>().0.iter().filter(|p| p[..3] != [255, 255, 255]).count();
+        assert!(non_white > 100, "the outline shows, got {non_white} pixels");
+        let s = 150.0 / 25.4;
+        assert_eq!(img.pixel((40.0 * s) as u32, (25.0 * s) as u32), [255, 255, 255, 255], "the inside stays empty");
+    }
+
+    #[test]
+    fn filled_shapes_without_a_stroke_do_not_gain_an_outline() {
+        let mut doc = doc_100mm();
+        let l = doc.default_layer();
+        doc.objects.push(square(l, Rect::new(20.0, 10.0, 60.0, 40.0), Rgba::rgb(255, 255, 255)));
+        let img = render_document(&doc, &RasterOptions::default()).unwrap();
+        assert!(img.rgba.as_chunks::<4>().0.iter().all(|p| p == &[255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn all_objects_bounds_include_off_mat_shapes_and_shift_the_origin() {
+        let mut doc = doc_100mm();
+        let l = doc.default_layer();
+        doc.objects.push(square(l, Rect::new(10.0, 10.0, 30.0, 30.0), Rgba::rgb(200, 0, 0)));
+        doc.objects.push(square(l, Rect::new(120.0, 10.0, 140.0, 30.0), Rgba::rgb(0, 0, 200)));
+        doc.objects.push(square(l, Rect::new(-30.0, 10.0, -20.0, 30.0), Rgba::rgb(0, 200, 0)));
+
+        let mat = render_document(&doc, &RasterOptions::default()).unwrap();
+        assert_eq!((mat.width, mat.height), (591, 295));
+        assert!(!mat.rgba.as_chunks::<4>().0.contains(&[0, 0, 200, 255]), "the mat export clips the off-mat piece");
+
+        let opts = RasterOptions { bounds: ExportBounds::all_objects(), ..RasterOptions::default() };
+        let all = render_document(&doc, &opts).unwrap();
+        let s = 150.0 / 25.4;
+        // x from -35 to 145 mm, y unchanged (the page is 50 mm tall, objects end at 35 mm).
+        assert_eq!(all.width, (180.0_f64 * s).round() as u32);
+        assert_eq!(all.height, mat.height);
+        let at_all = |x_mm: f64, y_mm: f64| all.pixel(((x_mm + 35.0) * s) as u32, (y_mm * s) as u32);
+        assert_eq!(at_all(130.0, 20.0), [0, 0, 200, 255], "off-mat piece to the right");
+        assert_eq!(at_all(-25.0, 20.0), [0, 200, 0, 255], "off-mat piece to the left");
+        assert_eq!(at_all(20.0, 20.0), [200, 0, 0, 255], "on-mat piece keeps its place");
     }
 }

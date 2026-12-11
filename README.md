@@ -59,9 +59,9 @@ protocol — no Windows, no Wine, no virtual machine.
 | Rhinestones | ❌ Not yet implemented | |
 | Design store / cloud library | ❌ Not planned | Local files only, by design |
 | Virtual cutter & tool-path preview | ✅ Implemented | Test jobs without hardware; simulated strokes shown on the canvas |
-| Image export (JPEG / PNG) | ✅ Implemented | File → *Export Image…*; DPI, JPEG quality, transparent PNG, optional page background |
-| Dimension Sheet | ✅ Implemented | File → *Export Dimension Sheet…*; each piece gets a label such as `5"X5.75"` above it (or `5"X5" ALL 4 PIECES` when identical pieces are grouped); choose layers and objects, quarter-inch rounding |
-| Kit Package export | ✅ Implemented | File → *Export Kit Package…*; writes `<Name>_Kit.svg`, `<Name>_Kit.jpg` and `<Name>_Dimensions.jpg` (or `<Name>_Paper.svg` and `.jpg`) |
+| Image export (JPEG / PNG) | ✅ Implemented | File → *Export Image…*; DPI, JPEG quality, transparent PNG, optional page background; area is *Mat / Page* or *All objects (fit content)*; hairline cut lines are always drawn at least 1.5 px wide |
+| Dimension Sheet | ✅ Implemented | File → *Export Dimension Sheet…*; each piece gets a label such as `5"X5.75"` above it (or `5"X5" ALL 4 PIECES` when identical pieces are grouped); choose layers and objects; sizes round to ¼ inch (0.1" or 0.05" optional); *Min piece size (in)* (default 0.5") skips specks and pattern dots; *Exclude placed images* (on by default); *Export selected objects only* when something is selected; white pieces get a dark outline so they show on the white sheet |
+| Kit Package export | ✅ Implemented | File → *Export Kit Package…*; writes `<Name>_Kit.svg`, `<Name>_Kit.jpg` and `<Name>_Dimensions.jpg` (or `<Name>_Paper.svg` and `.jpg`); a kit fits *All objects* by default so colors parked off the mat are not clipped, Paper keeps the 12 × 12 mat |
 | Tool cursors | ✅ Implemented | Crosshair for drawing tools, I-beam for Text, hand for Select/Edit Points, panning and Send, resize cursors on handles |
 | `ss-cli` batch tools | ✅ Implemented | `devices`, `probe`, `inspect`, `convert`, `batch`, `fonts`, `text`, `send`, `render`, `dimensions`, `kit-export` |
 
@@ -215,7 +215,9 @@ ss-cli text "Hello\nWorld" --font "Liberation Sans" --size 25 --bold -o hello.sv
 ss-cli render design.studio3 -o design.jpg --dpi 200 --quality 90   # JPEG/PNG by extension
 ss-cli render design.studio3 -o design.png --transparent            # transparent PNG
 ss-cli dimensions design.studio3 -o sheet.jpg --group-repeats --exclude-layer Background
-ss-cli kit-export design.studio3 --out-dir out --name Fox --kind kit    # or --kind paper
+ss-cli dimensions design.studio3 -o sheet.jpg --step 0.1 --min-size 1 --include-images
+ss-cli render design.studio3 -o all.jpg --bounds all              # include off-mat pieces
+ss-cli kit-export design.studio3 --out-dir out --name Fox --kind kit --bounds all    # or --kind paper (mat)
 ss-cli send design.studio3 --to usb              # cut on the first cutter
 ss-cli send design.studio3 --to virtual          # simulate a job
 ss-cli send design.studio3 --dry-run             # just encode and print stats

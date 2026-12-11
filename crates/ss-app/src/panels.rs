@@ -8,6 +8,17 @@ use ss_geom::{Affine, Rect, Vec2};
 use crate::app::{Action, units};
 use crate::canvas::color32;
 
+/// A slider with its label on a line of its own, sized to the space left, so a row can never be
+/// wider than a narrow drawer (the label plus a fixed-width slider used to push past its edge).
+pub(crate) fn labeled_slider(ui: &mut Ui, label: &str, slider: egui::Slider<'_>) -> egui::Response {
+    ui.label(label);
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - 64.0).clamp(80.0, 220.0);
+        ui.add(slider)
+    })
+    .inner
+}
+
 const MEDIA_PRESETS: &[(&str, &str)] = &[
     ("12x12", "Cutting mat 12 × 12 in"),
     ("12x24", "Cutting mat 12 × 24 in"),

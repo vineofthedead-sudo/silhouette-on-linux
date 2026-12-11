@@ -2,6 +2,7 @@
 //! companion app's `.craft` projects (read/write) and the native `.ssrs` project format
 //! (read/write).
 
+pub mod bounds;
 pub mod craft;
 pub mod dimension_sheet;
 pub mod dxf_io;

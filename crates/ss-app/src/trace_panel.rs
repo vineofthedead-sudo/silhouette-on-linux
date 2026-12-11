@@ -17,6 +17,7 @@ use ss_geom::trace::{
 use ss_geom::{BezPath, Point, ops};
 
 use crate::canvas::Canvas;
+use crate::panels::labeled_slider;
 
 /// Larger images are scaled down before tracing; this is V5's "Scale" smoothing in effect.
 const MAX_TRACE_SIDE: u32 = 768;
@@ -678,7 +679,7 @@ impl TracePanel {
             }
             ui.checkbox(&mut self.auto_knockout, "Auto").on_hover_text("Knock out the outer white background as soon as an image is picked");
         });
-        ui.add(egui::Slider::new(&mut self.knockout_tolerance, 0..=80).text("White tolerance"));
+        labeled_slider(ui, "White tolerance", egui::Slider::new(&mut self.knockout_tolerance, 0..=80));
     }
 
     /// The Image Effects panel: interactive crop and non-destructive color adjustments of the
@@ -741,9 +742,9 @@ impl TracePanel {
         ui.label("Color");
         let range = -ss_geom::adjust::ADJUST_RANGE..=ss_geom::adjust::ADJUST_RANGE;
         let responses = [
-            ui.add(egui::Slider::new(&mut adj.saturation, range.clone()).text("Saturation")),
-            ui.add(egui::Slider::new(&mut adj.contrast, range.clone()).text("Contrast")),
-            ui.add(egui::Slider::new(&mut adj.brightness, range).text("Brightness")),
+            labeled_slider(ui, "Saturation", egui::Slider::new(&mut adj.saturation, range.clone())),
+            labeled_slider(ui, "Contrast", egui::Slider::new(&mut adj.contrast, range.clone())),
+            labeled_slider(ui, "Brightness", egui::Slider::new(&mut adj.brightness, range)),
         ];
         if responses.iter().any(egui::Response::changed) {
             if self.adjust_before.is_none() {
@@ -788,13 +789,11 @@ impl TracePanel {
     pub fn wand_ui(&mut self, ui: &mut Ui, editor: &Editor, canvas: &mut Canvas) {
         let mut changed = false;
         let mut reselect = false;
-        ui.horizontal(|ui| {
-            reselect |= ui.add(egui::Slider::new(&mut self.wand_opts.tolerance, 0.0..=100.0).text("Tolerance")).changed();
-            let tip = "Eyedropper: click a color on the image to select everything close to it";
-            if ui.selectable_label(self.eyedropper_armed, "Eyedropper").on_hover_text(tip).clicked() {
-                self.eyedropper_armed = !self.eyedropper_armed;
-            }
-        });
+        reselect |= labeled_slider(ui, "Tolerance", egui::Slider::new(&mut self.wand_opts.tolerance, 0.0..=100.0)).changed();
+        let tip = "Eyedropper: click a color on the image to select everything close to it";
+        if ui.selectable_label(self.eyedropper_armed, "Eyedropper").on_hover_text(tip).clicked() {
+            self.eyedropper_armed = !self.eyedropper_armed;
+        }
         if self.eyedropper_armed {
             ui.weak("Click the image to pick the target color.");
         }
@@ -889,18 +888,17 @@ impl TracePanel {
             ui.label(format!("Source: Magic Wand selection ({n} px, {} contour(s))", self.contours));
         } else {
             ui.label("Source: image threshold. Opaque images trace their dark areas; images with transparency trace their opaque shape.");
-            changed |= ui.add(egui::Slider::new(&mut self.opts.threshold, 1..=254).text("Threshold")).changed();
+            changed |= labeled_slider(ui, "Threshold", egui::Slider::new(&mut self.opts.threshold, 1..=254)).changed();
             changed |= ui
                 .add(egui::DragValue::new(&mut self.opts.min_area_px).range(0.0..=10_000.0).speed(0.5).prefix("Ignore specks under ").suffix(" px²"))
                 .changed();
             changed |= ui.checkbox(&mut self.opts.invert, "Invert (trace the light areas)").changed();
         }
-        changed |= ui
-            .add(egui::Slider::new(&mut self.opts.blur_sigma, 0.0..=4.0).text("Image smoothing (Scale)"))
+        changed |= labeled_slider(ui, "Image smoothing (Scale)", egui::Slider::new(&mut self.opts.blur_sigma, 0.0..=4.0))
             .on_hover_text("Gaussian pre-smoothing (px) before contour extraction to clean low-res/JPEG noise")
             .changed();
-        changed |= ui.add(egui::Slider::new(&mut self.opts.smoothing, 0.0..=1.0).text("Corner smoothing")).changed();
-        ui.horizontal(|ui| {
+        changed |= labeled_slider(ui, "Corner smoothing", egui::Slider::new(&mut self.opts.smoothing, 0.0..=1.0)).changed();
+        ui.horizontal_wrapped(|ui| {
             if !use_wand {
                 changed |= ui.checkbox(&mut self.live_preview, "Preview").changed();
             }
@@ -932,7 +930,7 @@ impl TracePanel {
             }
         });
         ui.checkbox(&mut self.dilate_extract, "Dilate mask (1 px) on Extract");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.fill_holes, "Fill interior holes")
                 .on_hover_text("Close pinholes inside each extracted piece. Holes larger than Max hole stay as cut-outs. Uncheck to keep every hole.");
             ui.add_enabled(
@@ -1369,5 +1367,83 @@ mod tests {
         ed.redo();
         assert!(panel.prepare(&mut ed, id));
         assert_eq!(consumed_count(&panel), extracted, "redo brings the same pixels back");
+    }
+    /// Runs each drawer's content inside the real drawer shell at a window of `screen_w` px and
+    /// returns the names of drawers whose rows spill past the horizontal edges of the scroll area.
+    fn drawers_overflowing(screen_w: f32) -> Vec<String> {
+        use crate::app::{DRAWER_DEFAULT_WIDTH, show_drawer};
+        use crate::shell::DockPanel;
+        let mut bad = Vec::new();
+        let panels = [
+            DockPanel::PageSetup,
+            DockPanel::Properties,
+            DockPanel::ImageEffects,
+            DockPanel::TraceWand,
+            DockPanel::Replicate,
+            DockPanel::Layers,
+            DockPanel::ToolOptions,
+        ];
+        for panel in panels {
+            let (mut ed, id) = catalog();
+            let layer = ed.doc.default_layer();
+            let mut active = layer;
+            let mut canvas = Canvas::default();
+            let mut tp = TracePanel::default();
+            tp.wand_opts.tolerance = 20.0;
+            let mut settings = ss_config::Settings::default();
+            let mut mat = ss_doc::CuttingMat::default();
+            let (mut actions, mut status) = (Vec::new(), String::new());
+            let ctx = egui::Context::default();
+            let mut worst: Option<(f32, f32)> = None;
+            let mut drawer_w = 0.0;
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screen_w, 900.0))),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(raw, |ui| {
+                    show_drawer(ui, panel.label(), |ui| {
+                        drawer_w = ui.max_rect().width();
+                        match panel {
+                            DockPanel::PageSetup => {
+                                crate::panels::page(ui, &mut ed, &mut settings, &mut mat, &mut actions, &mut status);
+                            }
+                            DockPanel::Properties => {
+                                let b = Some(ss_geom::Rect::new(0.0, 0.0, 24.0, 24.0));
+                                crate::panels::properties(ui, &mut ed, b, ss_config::Units::Mm, &mut actions, &mut status);
+                            }
+                            DockPanel::ImageEffects => tp.effects_ui(ui, &mut ed, &mut canvas, &mut status),
+                            DockPanel::TraceWand => {
+                                tp.wand_ui(ui, &ed, &mut canvas);
+                                ui.separator();
+                                tp.ui(ui, &mut ed, layer, &mut canvas, &mut status);
+                            }
+                            DockPanel::Replicate => crate::panels::replicate(ui, &mut ed, ss_config::Units::Mm, &mut status),
+                            DockPanel::Layers => crate::panels::layers(ui, &mut ed, &mut active),
+                            DockPanel::ToolOptions => canvas.edit_points_ui(ui, &mut ed, &mut status),
+                        }
+                        let (used, clip) = (ui.min_rect(), ui.clip_rect());
+                        worst = Some((clip.left() - used.left(), used.right() - clip.right()));
+                    });
+                });
+                out.drop_without_applying_deltas();
+            }
+            let _ = id;
+            assert!((drawer_w - (DRAWER_DEFAULT_WIDTH - 20.0)).abs() < 40.0, "{panel:?} drawer is {drawer_w} px wide at {screen_w}");
+            if let Some((left, right)) = worst
+                && (left > 0.5 || right > 0.5)
+            {
+                bad.push(format!("{} (left {left:.1}, right {right:.1})", panel.label()));
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn every_drawer_fits_inside_its_scroll_area_at_narrow_and_wide_windows() {
+        for w in [1024.0, 1920.0] {
+            let bad = drawers_overflowing(w);
+            assert!(bad.is_empty(), "drawers overflow at {w} px: {bad:?}");
+        }
     }
 }

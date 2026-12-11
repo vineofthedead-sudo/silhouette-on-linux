@@ -105,6 +105,10 @@ enum Cmd {
         /// Do not draw the document's background image.
         #[arg(long)]
         no_background: bool,
+        /// `mat`: the page only (default). `all`: grow the picture to include every object, such
+        /// as pieces parked off the mat.
+        #[arg(long, value_enum, default_value = "mat")]
+        bounds: BoundsArg,
     },
     /// Make a dimension sheet: every element once, with its size in inches above it.
     Dimensions {
@@ -119,15 +123,8 @@ enum Cmd {
         /// Show identical pieces together under one label, such as `5"X5" ALL 4 PIECES`.
         #[arg(long)]
         group_repeats: bool,
-        /// Plural noun for grouped labels, for example `hearts`.
-        #[arg(long)]
-        group_label: Option<String>,
-        /// Leave out every object on this layer (repeatable).
-        #[arg(long = "exclude-layer")]
-        exclude_layer: Vec<String>,
-        /// Round sizes to a multiple of this many inches.
-        #[arg(long, default_value_t = ss_formats::dimension_sheet::DEFAULT_ROUNDING_STEP_IN)]
-        step: f64,
+        #[command(flatten)]
+        sheet: SheetArgs,
     },
     /// Write a kit folder: SVG, preview JPEG and (for `--kind kit`) the dimension sheet.
     KitExport {
@@ -148,13 +145,14 @@ enum Cmd {
         /// Label every piece on the dimension sheet instead of grouping identical ones.
         #[arg(long)]
         no_group_repeats: bool,
-        /// Plural noun for grouped labels, for example `hearts`.
-        #[arg(long)]
-        group_label: Option<String>,
-        /// Leave this layer off the dimension sheet (repeatable).
-        #[arg(long = "exclude-layer")]
-        exclude_layer: Vec<String>,
-    },    /// Encode a design as a cut job and send it to a cutter, a file, or the virtual cutter.
+        /// Area of the SVG and preview JPEG: `mat` (the page) or `all` (every object, so pieces
+        /// parked off the mat are kept). Defaults to `all` for `--kind kit` and `mat` for `paper`.
+        #[arg(long, value_enum)]
+        bounds: Option<BoundsArg>,
+        #[command(flatten)]
+        sheet: SheetArgs,
+    },
+    /// Encode a design as a cut job and send it to a cutter, a file, or the virtual cutter.
     Send {
         /// Design file to cut.
         file: PathBuf,
@@ -678,6 +676,43 @@ fn system_fonts() -> Result<ss_text::FontLibrary> {
     }
     Ok(lib)
 }
+/// Options shared by every command that builds a dimension sheet.
+#[derive(clap::Args, Clone, Debug)]
+struct SheetArgs {
+    /// Plural noun for grouped labels, for example `hearts`.
+    #[arg(long)]
+    group_label: Option<String>,
+    /// Leave out every object on this layer (repeatable).
+    #[arg(long = "exclude-layer")]
+    exclude_layer: Vec<String>,
+    /// Round sizes to a multiple of this many inches (0.25, 0.1 or 0.05).
+    #[arg(long, default_value_t = ss_formats::dimension_sheet::DEFAULT_ROUNDING_STEP_IN)]
+    step: f64,
+    /// Skip pieces whose longest side is under this many inches (pattern dots and specks).
+    #[arg(long = "min-size", default_value_t = ss_formats::dimension_sheet::DEFAULT_MIN_PIECE_IN)]
+    min_size: f64,
+    /// Also measure placed pictures, which are skipped by default.
+    #[arg(long)]
+    include_images: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BoundsArg {
+    /// The mat / page rectangle.
+    Mat,
+    /// Every visible object plus a margin, never smaller than the page.
+    All,
+}
+
+impl From<BoundsArg> for ss_formats::bounds::ExportBounds {
+    fn from(b: BoundsArg) -> Self {
+        match b {
+            BoundsArg::Mat => Self::MatPage,
+            BoundsArg::All => Self::all_objects(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum KitKindArg {
     Kit,
@@ -697,23 +732,36 @@ fn open_design(input: &Path) -> Result<Document> {
     ss_formats::open(input).with_context(|| format!("cannot open {}", input.display()))
 }
 
-fn render_cmd(input: &Path, output: &Path, dpi: f64, quality: u8, transparent: bool, no_background: bool) -> Result<()> {
+fn render_cmd(input: &Path, output: &Path, dpi: f64, quality: u8, transparent: bool, no_background: bool, bounds: BoundsArg) -> Result<()> {
     use ss_formats::raster::{Backdrop, ImageFormat, RasterOptions};
     let format = ImageFormat::from_path(output).with_context(|| format!("{}: the output must end in .jpg, .jpeg or .png", output.display()))?;
     if transparent && format == ImageFormat::Jpeg {
         bail!("--transparent needs a .png output; JPEG has no transparency");
     }
     let doc = open_design(input)?;
-    let opts = RasterOptions { dpi, backdrop: if transparent { Backdrop::Transparent } else { Backdrop::White }, include_background: !no_background };
+    let opts = RasterOptions { dpi, backdrop: if transparent { Backdrop::Transparent } else { Backdrop::White }, include_background: !no_background, bounds: bounds.into(), ..RasterOptions::default() };
     let img = ss_formats::raster::render_document(&doc, &opts)?;
     img.save(output, quality).with_context(|| format!("cannot write {}", output.display()))?;
     println!("{} -> {} ({} x {} px at {dpi} dpi)", input.display(), output.display(), img.width, img.height);
     Ok(())
 }
 
-fn sheet_options(doc: &Document, group_repeats: bool, group_label: Option<String>, exclude_layers: &[String], step: f64) -> Result<ss_formats::dimension_sheet::SheetOptions> {
-    let mut opts = ss_formats::dimension_sheet::SheetOptions { group_repeats, group_label, rounding_step_in: step, ..Default::default() };
-    for name in exclude_layers {
+fn sheet_options(doc: &Document, group_repeats: bool, args: &SheetArgs) -> Result<ss_formats::dimension_sheet::SheetOptions> {
+    if !args.step.is_finite() || args.step <= 0.0 {
+        bail!("--step must be a positive number of inches such as 0.25");
+    }
+    if !args.min_size.is_finite() || args.min_size < 0.0 {
+        bail!("--min-size must be zero or more inches");
+    }
+    let mut opts = ss_formats::dimension_sheet::SheetOptions {
+        group_repeats,
+        group_label: args.group_label.clone(),
+        rounding_step_in: args.step,
+        min_piece_in: args.min_size,
+        include_images: args.include_images,
+        ..Default::default()
+    };
+    for name in &args.exclude_layer {
         let ids = ss_formats::dimension_sheet::layers_named(doc, name);
         if ids.is_empty() {
             let known: Vec<&str> = doc.layers.iter().map(|l| l.name.as_str()).collect();
@@ -724,20 +772,9 @@ fn sheet_options(doc: &Document, group_repeats: bool, group_label: Option<String
     Ok(opts)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dimensions_cmd(
-    input: &Path,
-    output: &Path,
-    dpi: f64,
-    quality: u8,
-    group_repeats: bool,
-    group_label: Option<String>,
-    exclude_layers: &[String],
-    step: f64,
-    fonts: &ss_text::FontLibrary,
-) -> Result<()> {
+fn dimensions_cmd(input: &Path, output: &Path, dpi: f64, quality: u8, group_repeats: bool, args: &SheetArgs, fonts: &ss_text::FontLibrary) -> Result<()> {
     let doc = open_design(input)?;
-    let opts = sheet_options(&doc, group_repeats, group_label, exclude_layers, step)?;
+    let opts = sheet_options(&doc, group_repeats, args)?;
     let sheet = ss_formats::dimension_sheet::build_sheet(&doc, &opts, fonts)?;
     ss_formats::dimension_sheet::export_sheet(&doc, output, &opts, fonts, dpi, quality)?;
     for item in &sheet.items {
@@ -756,15 +793,18 @@ fn kit_export_cmd(
     dpi: f64,
     quality: u8,
     no_group_repeats: bool,
-    group_label: Option<String>,
-    exclude_layers: &[String],
+    bounds: Option<BoundsArg>,
+    args: &SheetArgs,
     fonts: Option<&ss_text::FontLibrary>,
 ) -> Result<()> {
     let doc = open_design(input)?;
     let mut opts = ss_formats::kit::KitOptions::new(name, kind.into());
     opts.dpi = dpi;
     opts.jpeg_quality = quality;
-    opts.sheet = sheet_options(&doc, !no_group_repeats, group_label, exclude_layers, ss_formats::dimension_sheet::DEFAULT_ROUNDING_STEP_IN)?;
+    if let Some(b) = bounds {
+        opts.bounds = b.into();
+    }
+    opts.sheet = sheet_options(&doc, !no_group_repeats, args)?;
     for p in ss_formats::kit::export_kit(&doc, out_dir, &opts, fonts)? {
         println!("wrote {}", p.display());
     }
@@ -782,15 +822,14 @@ fn main() -> Result<()> {
         Cmd::Text { text, font, size, bold, italic, letter_spacing, line_spacing, outline, output } => {
             text_cmd(&text, &font, size, bold, italic, letter_spacing, line_spacing, outline, &output)
         }
-        Cmd::Render { input, output, dpi, quality, transparent, no_background } => render_cmd(&input, &output, dpi, quality, transparent, no_background),
-        Cmd::Dimensions { input, output, dpi, quality, group_repeats, group_label, exclude_layer, step } => {
-            dimensions_cmd(&input, &output, dpi, quality, group_repeats, group_label, &exclude_layer, step, &system_fonts()?)
-        }
-        Cmd::KitExport { input, out_dir, name, kind, dpi, quality, no_group_repeats, group_label, exclude_layer } => {
+        Cmd::Render { input, output, dpi, quality, transparent, no_background, bounds } => render_cmd(&input, &output, dpi, quality, transparent, no_background, bounds),
+        Cmd::Dimensions { input, output, dpi, quality, group_repeats, sheet } => dimensions_cmd(&input, &output, dpi, quality, group_repeats, &sheet, &system_fonts()?),
+        Cmd::KitExport { input, out_dir, name, kind, dpi, quality, no_group_repeats, bounds, sheet } => {
             // Only the full kit draws labels, so only it needs to scan the installed fonts.
             let fonts = matches!(kind, KitKindArg::Kit).then(system_fonts).transpose()?;
-            kit_export_cmd(&input, &out_dir, &name, kind, dpi, quality, no_group_repeats, group_label, &exclude_layer, fonts.as_ref())
-        }        Cmd::Send {
+            kit_export_cmd(&input, &out_dir, &name, kind, dpi, quality, no_group_repeats, bounds, &sheet, fonts.as_ref())
+        }
+        Cmd::Send {
             file,
             to,
             output,
@@ -868,14 +907,73 @@ mod tests {
     fn render_writes_jpeg_and_png_and_rejects_transparent_jpeg() {
         let dir = temp("render");
         let input = design(&dir);
-        render_cmd(&input, &dir.join("a.jpg"), 40.0, 92, false, false).unwrap();
-        render_cmd(&input, &dir.join("b.png"), 40.0, 92, true, true).unwrap();
+        render_cmd(&input, &dir.join("a.jpg"), 40.0, 92, false, false, BoundsArg::Mat).unwrap();
+        render_cmd(&input, &dir.join("b.png"), 40.0, 92, true, true, BoundsArg::Mat).unwrap();
         assert_eq!(&std::fs::read(dir.join("a.jpg")).unwrap()[..2], b"\xFF\xD8");
         let png = image::load_from_memory(&std::fs::read(dir.join("b.png")).unwrap()).unwrap().to_rgba8();
         assert_eq!(png.get_pixel(1, 1)[3], 0, "transparent page");
-        assert!(render_cmd(&input, &dir.join("c.jpg"), 40.0, 92, true, false).is_err());
-        assert!(render_cmd(&input, &dir.join("c.bmp"), 40.0, 92, false, false).is_err());
-        assert!(render_cmd(&input, &dir.join("c.png"), 5000.0, 92, false, false).is_err());
+        assert!(render_cmd(&input, &dir.join("c.jpg"), 40.0, 92, true, false, BoundsArg::Mat).is_err());
+        assert!(render_cmd(&input, &dir.join("c.bmp"), 40.0, 92, false, false, BoundsArg::Mat).is_err());
+        assert!(render_cmd(&input, &dir.join("c.png"), 5000.0, 92, false, false, BoundsArg::Mat).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Like `design`, plus a piece parked right of the 12 x 12 in mat.
+    fn design_with_off_mat_piece(dir: &Path) -> PathBuf {
+        let mut doc = ss_formats::open(&design(dir)).unwrap();
+        let l = doc.default_layer();
+        let x = doc.page.width_mm + 40.0;
+        let mut o = Object::path("Parked", l, Rect::new(x, 20.0, x + 60.0, 80.0).to_path(0.0));
+        o.style = Style::paper(Rgba::rgb(0, 0, 255));
+        doc.objects.push(o);
+        let path = dir.join("off-mat.ssrs");
+        ss_formats::save(&doc, &path).unwrap();
+        path
+    }
+
+    #[test]
+    fn render_bounds_mat_clips_off_mat_pieces_and_all_keeps_them() {
+        let dir = temp("render-bounds");
+        let input = design_with_off_mat_piece(&dir);
+        render_cmd(&input, &dir.join("mat.png"), 20.0, 92, false, false, BoundsArg::Mat).unwrap();
+        render_cmd(&input, &dir.join("all.png"), 20.0, 92, false, false, BoundsArg::All).unwrap();
+        let mat = image::open(dir.join("mat.png")).unwrap().to_rgba8();
+        let all = image::open(dir.join("all.png")).unwrap().to_rgba8();
+        assert_eq!(mat.width(), (304.8_f64 * 20.0 / 25.4).round() as u32);
+        assert!(all.width() > mat.width(), "{} vs {}", all.width(), mat.width());
+        let blue = |img: &image::RgbaImage| img.pixels().filter(|p| p[2] > 200 && p[0] < 60).count();
+        assert_eq!(blue(&mat), 0);
+        assert!(blue(&all) > 50);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn args() -> SheetArgs {
+        SheetArgs { group_label: None, exclude_layer: Vec::new(), step: 0.25, min_size: 0.5, include_images: false }
+    }
+
+    #[test]
+    fn sheet_options_default_to_quarter_inches_and_filters() {
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from(["ss-cli", "dimensions", "in.studio3", "-o", "out.jpg"]).unwrap();
+        let Cmd::Dimensions { sheet, .. } = cli.cmd else { panic!("dimensions") };
+        assert_eq!((sheet.step, sheet.min_size, sheet.include_images), (0.25, 0.5, false));
+        let cli = Cli::try_parse_from(["ss-cli", "dimensions", "in.studio3", "-o", "out.jpg", "--step", "0.1", "--min-size", "1.5", "--include-images"]).unwrap();
+        let Cmd::Dimensions { sheet, .. } = cli.cmd else { panic!("dimensions") };
+        assert_eq!((sheet.step, sheet.min_size, sheet.include_images), (0.1, 1.5, true));
+
+        let dir = temp("sheet-opts");
+        let doc = ss_formats::open(&design(&dir)).unwrap();
+        let opts = sheet_options(&doc, false, &args()).unwrap();
+        assert_eq!((opts.rounding_step_in, opts.min_piece_in, opts.include_images), (0.25, 0.5, false));
+        let sheet = ss_formats::dimension_sheet::build_sheet(&doc, &opts, &fonts()).unwrap();
+        assert!(sheet.items.iter().all(|i| i.label == "2.25\"X2.25\""), "{:?}", sheet.items.iter().map(|i| &i.label).collect::<Vec<_>>());
+
+        // A big minimum size filters every piece out; bad numbers are rejected.
+        let none = SheetArgs { min_size: 5.0, ..args() };
+        let opts = sheet_options(&doc, false, &none).unwrap();
+        assert!(ss_formats::dimension_sheet::build_sheet(&doc, &opts, &fonts()).is_err());
+        assert!(sheet_options(&doc, false, &SheetArgs { step: 0.0, ..args() }).is_err());
+        assert!(sheet_options(&doc, false, &SheetArgs { min_size: -1.0, ..args() }).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -883,9 +981,11 @@ mod tests {
     fn dimensions_honors_layer_exclusion_and_unknown_layers_fail() {
         let dir = temp("dims");
         let input = design(&dir);
-        dimensions_cmd(&input, &dir.join("d.jpg"), 30.0, 90, true, Some("pieces".into()), &["overlay".into()], 0.05, &fonts()).unwrap();
+        let exclude = SheetArgs { group_label: Some("pieces".into()), exclude_layer: vec!["overlay".into()], ..args() };
+        dimensions_cmd(&input, &dir.join("d.jpg"), 30.0, 90, true, &exclude, &fonts()).unwrap();
         assert!(std::fs::metadata(dir.join("d.jpg")).unwrap().len() > 500);
-        let err = dimensions_cmd(&input, &dir.join("e.jpg"), 30.0, 90, false, None, &["nope".into()], 0.05, &fonts()).unwrap_err();
+        let unknown = SheetArgs { exclude_layer: vec!["nope".into()], ..args() };
+        let err = dimensions_cmd(&input, &dir.join("e.jpg"), 30.0, 90, false, &unknown, &fonts()).unwrap_err();
         assert!(err.to_string().contains("no layer named"), "{err}");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -895,16 +995,34 @@ mod tests {
         let dir = temp("kit");
         let input = design(&dir);
         let out = dir.join("kits");
-        kit_export_cmd(&input, &out, "Hearts", KitKindArg::Kit, 30.0, 90, false, None, &[], Some(&fonts())).unwrap();
+        kit_export_cmd(&input, &out, "Hearts", KitKindArg::Kit, 30.0, 90, false, None, &args(), Some(&fonts())).unwrap();
         for name in ["Hearts_Kit.svg", "Hearts_Kit.jpg", "Hearts_Dimensions.jpg"] {
             assert!(std::fs::metadata(out.join(name)).unwrap().len() > 100, "{name}");
         }
         let paper = dir.join("paper");
-        kit_export_cmd(&input, &paper, "Hearts", KitKindArg::Paper, 30.0, 90, false, None, &[], None).unwrap();
+        kit_export_cmd(&input, &paper, "Hearts", KitKindArg::Paper, 30.0, 90, false, None, &args(), None).unwrap();
         for name in ["Hearts_Paper.svg", "Hearts_Paper.jpg"] {
             assert!(std::fs::metadata(paper.join(name)).unwrap().len() > 100, "{name}");
         }
         assert_eq!(std::fs::read_dir(&paper).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn kit_export_bounds_default_by_kind_and_can_be_overridden() {
+        let dir = temp("kit-bounds");
+        let input = design_with_off_mat_piece(&dir);
+        let view_w = |svg: &Path| {
+            let s = std::fs::read_to_string(svg).unwrap();
+            let vb = s.split("viewBox=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+            vb.split(' ').nth(2).unwrap().parse::<f64>().unwrap()
+        };
+        kit_export_cmd(&input, &dir.join("k"), "Fox", KitKindArg::Kit, 20.0, 90, false, None, &args(), Some(&fonts())).unwrap();
+        kit_export_cmd(&input, &dir.join("p"), "Fox", KitKindArg::Paper, 20.0, 90, false, None, &args(), None).unwrap();
+        kit_export_cmd(&input, &dir.join("m"), "Fox", KitKindArg::Kit, 20.0, 90, false, Some(BoundsArg::Mat), &args(), Some(&fonts())).unwrap();
+        assert!(view_w(&dir.join("k/Fox_Kit.svg")) > 304.9, "kit defaults to all objects");
+        assert!((view_w(&dir.join("p/Fox_Paper.svg")) - 304.8).abs() < 0.01, "paper defaults to the mat");
+        assert!((view_w(&dir.join("m/Fox_Kit.svg")) - 304.8).abs() < 0.01, "--bounds mat overrides the kit default");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
