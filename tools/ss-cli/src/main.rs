@@ -87,7 +87,74 @@ enum Cmd {
         #[arg(long, short)]
         output: PathBuf,
     },
-    /// Encode a design as a cut job and send it to a cutter, a file, or the virtual cutter.
+    /// Render a design to a JPEG or PNG preview (format chosen by the output extension).
+    Render {
+        input: PathBuf,
+        /// Output image (.jpg, .jpeg or .png).
+        #[arg(long, short)]
+        output: PathBuf,
+        /// Resolution, dots per inch.
+        #[arg(long, default_value_t = ss_formats::raster::DEFAULT_DPI)]
+        dpi: f64,
+        /// JPEG quality, 1-100.
+        #[arg(long, default_value_t = ss_formats::raster::DEFAULT_JPEG_QUALITY)]
+        quality: u8,
+        /// Leave the page transparent instead of white (PNG only).
+        #[arg(long)]
+        transparent: bool,
+        /// Do not draw the document's background image.
+        #[arg(long)]
+        no_background: bool,
+    },
+    /// Make a dimension sheet: every element once, with its size in inches above it.
+    Dimensions {
+        input: PathBuf,
+        /// Output image (.jpg, .jpeg or .png).
+        #[arg(long, short)]
+        output: PathBuf,
+        #[arg(long, default_value_t = ss_formats::raster::DEFAULT_DPI)]
+        dpi: f64,
+        #[arg(long, default_value_t = ss_formats::raster::DEFAULT_JPEG_QUALITY)]
+        quality: u8,
+        /// Show identical pieces together under one label, such as `5"X5" ALL 4 PIECES`.
+        #[arg(long)]
+        group_repeats: bool,
+        /// Plural noun for grouped labels, for example `hearts`.
+        #[arg(long)]
+        group_label: Option<String>,
+        /// Leave out every object on this layer (repeatable).
+        #[arg(long = "exclude-layer")]
+        exclude_layer: Vec<String>,
+        /// Round sizes to a multiple of this many inches.
+        #[arg(long, default_value_t = ss_formats::dimension_sheet::DEFAULT_ROUNDING_STEP_IN)]
+        step: f64,
+    },
+    /// Write a kit folder: SVG, preview JPEG and (for `--kind kit`) the dimension sheet.
+    KitExport {
+        input: PathBuf,
+        /// Folder to write into (created if needed).
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Base name of the files, e.g. `Hearts` gives `Hearts_Kit.svg`.
+        #[arg(long)]
+        name: String,
+        /// `kit`: SVG, JPEG and dimension sheet. `paper`: SVG and JPEG only.
+        #[arg(long, value_enum, default_value = "kit")]
+        kind: KitKindArg,
+        #[arg(long, default_value_t = ss_formats::raster::DEFAULT_DPI)]
+        dpi: f64,
+        #[arg(long, default_value_t = ss_formats::raster::DEFAULT_JPEG_QUALITY)]
+        quality: u8,
+        /// Label every piece on the dimension sheet instead of grouping identical ones.
+        #[arg(long)]
+        no_group_repeats: bool,
+        /// Plural noun for grouped labels, for example `hearts`.
+        #[arg(long)]
+        group_label: Option<String>,
+        /// Leave this layer off the dimension sheet (repeatable).
+        #[arg(long = "exclude-layer")]
+        exclude_layer: Vec<String>,
+    },    /// Encode a design as a cut job and send it to a cutter, a file, or the virtual cutter.
     Send {
         /// Design file to cut.
         file: PathBuf,
@@ -604,6 +671,105 @@ fn run(handle: ss_device::JobHandle) -> Result<()> {
     Ok(())
 }
 
+fn system_fonts() -> Result<ss_text::FontLibrary> {
+    let lib = ss_text::FontLibrary::system();
+    if lib.is_empty() {
+        bail!("no fonts found; install a font package such as ttf-dejavu");
+    }
+    Ok(lib)
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum KitKindArg {
+    Kit,
+    Paper,
+}
+
+impl From<KitKindArg> for ss_formats::kit::KitKind {
+    fn from(k: KitKindArg) -> Self {
+        match k {
+            KitKindArg::Kit => Self::Kit,
+            KitKindArg::Paper => Self::Paper,
+        }
+    }
+}
+
+fn open_design(input: &Path) -> Result<Document> {
+    ss_formats::open(input).with_context(|| format!("cannot open {}", input.display()))
+}
+
+fn render_cmd(input: &Path, output: &Path, dpi: f64, quality: u8, transparent: bool, no_background: bool) -> Result<()> {
+    use ss_formats::raster::{Backdrop, ImageFormat, RasterOptions};
+    let format = ImageFormat::from_path(output).with_context(|| format!("{}: the output must end in .jpg, .jpeg or .png", output.display()))?;
+    if transparent && format == ImageFormat::Jpeg {
+        bail!("--transparent needs a .png output; JPEG has no transparency");
+    }
+    let doc = open_design(input)?;
+    let opts = RasterOptions { dpi, backdrop: if transparent { Backdrop::Transparent } else { Backdrop::White }, include_background: !no_background };
+    let img = ss_formats::raster::render_document(&doc, &opts)?;
+    img.save(output, quality).with_context(|| format!("cannot write {}", output.display()))?;
+    println!("{} -> {} ({} x {} px at {dpi} dpi)", input.display(), output.display(), img.width, img.height);
+    Ok(())
+}
+
+fn sheet_options(doc: &Document, group_repeats: bool, group_label: Option<String>, exclude_layers: &[String], step: f64) -> Result<ss_formats::dimension_sheet::SheetOptions> {
+    let mut opts = ss_formats::dimension_sheet::SheetOptions { group_repeats, group_label, rounding_step_in: step, ..Default::default() };
+    for name in exclude_layers {
+        let ids = ss_formats::dimension_sheet::layers_named(doc, name);
+        if ids.is_empty() {
+            let known: Vec<&str> = doc.layers.iter().map(|l| l.name.as_str()).collect();
+            bail!("no layer named {name:?}; layers are: {}", known.join(", "));
+        }
+        opts.exclude_layers.extend(ids);
+    }
+    Ok(opts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dimensions_cmd(
+    input: &Path,
+    output: &Path,
+    dpi: f64,
+    quality: u8,
+    group_repeats: bool,
+    group_label: Option<String>,
+    exclude_layers: &[String],
+    step: f64,
+    fonts: &ss_text::FontLibrary,
+) -> Result<()> {
+    let doc = open_design(input)?;
+    let opts = sheet_options(&doc, group_repeats, group_label, exclude_layers, step)?;
+    let sheet = ss_formats::dimension_sheet::build_sheet(&doc, &opts, fonts)?;
+    ss_formats::dimension_sheet::export_sheet(&doc, output, &opts, fonts, dpi, quality)?;
+    for item in &sheet.items {
+        println!("  {}", item.label);
+    }
+    println!("{} -> {} ({} items)", input.display(), output.display(), sheet.items.len());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kit_export_cmd(
+    input: &Path,
+    out_dir: &Path,
+    name: &str,
+    kind: KitKindArg,
+    dpi: f64,
+    quality: u8,
+    no_group_repeats: bool,
+    group_label: Option<String>,
+    exclude_layers: &[String],
+    fonts: Option<&ss_text::FontLibrary>,
+) -> Result<()> {
+    let doc = open_design(input)?;
+    let mut opts = ss_formats::kit::KitOptions::new(name, kind.into());
+    opts.dpi = dpi;
+    opts.jpeg_quality = quality;
+    opts.sheet = sheet_options(&doc, !no_group_repeats, group_label, exclude_layers, ss_formats::dimension_sheet::DEFAULT_ROUNDING_STEP_IN)?;
+    for p in ss_formats::kit::export_kit(&doc, out_dir, &opts, fonts)? {
+        println!("wrote {}", p.display());
+    }
+    Ok(())
+}
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
@@ -616,7 +782,15 @@ fn main() -> Result<()> {
         Cmd::Text { text, font, size, bold, italic, letter_spacing, line_spacing, outline, output } => {
             text_cmd(&text, &font, size, bold, italic, letter_spacing, line_spacing, outline, &output)
         }
-        Cmd::Send {
+        Cmd::Render { input, output, dpi, quality, transparent, no_background } => render_cmd(&input, &output, dpi, quality, transparent, no_background),
+        Cmd::Dimensions { input, output, dpi, quality, group_repeats, group_label, exclude_layer, step } => {
+            dimensions_cmd(&input, &output, dpi, quality, group_repeats, group_label, &exclude_layer, step, &system_fonts()?)
+        }
+        Cmd::KitExport { input, out_dir, name, kind, dpi, quality, no_group_repeats, group_label, exclude_layer } => {
+            // Only the full kit draws labels, so only it needs to scan the installed fonts.
+            let fonts = matches!(kind, KitKindArg::Kit).then(system_fonts).transpose()?;
+            kit_export_cmd(&input, &out_dir, &name, kind, dpi, quality, no_group_repeats, group_label, &exclude_layer, fonts.as_ref())
+        }        Cmd::Send {
             file,
             to,
             output,
@@ -653,5 +827,84 @@ fn main() -> Result<()> {
             auto_search,
             dry_run,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ss_doc::{Layer, Object, Rgba, Style};
+    use ss_geom::{Rect, Shape as _};
+
+    fn fonts() -> ss_text::FontLibrary {
+        ss_text::FontLibrary::from_data([epaint_default_fonts::UBUNTU_LIGHT.to_vec()])
+    }
+
+    fn design(dir: &Path) -> PathBuf {
+        let mut doc = Document::default();
+        let l = doc.default_layer();
+        let overlay = Layer::new("Overlay");
+        let overlay_id = overlay.id;
+        doc.layers.push(overlay);
+        for (i, layer) in [l, l, overlay_id].into_iter().enumerate() {
+            let x = 20.0 + i as f64 * 70.0;
+            let mut o = Object::path(format!("Piece {i}"), layer, Rect::new(x, 20.0, x + 60.0, 80.0).to_path(0.0));
+            o.style = Style::paper(Rgba::rgb(200, 40 * i as u8, 60));
+            doc.objects.push(o);
+        }
+        let path = dir.join("design.ssrs");
+        ss_formats::save(&doc, &path).unwrap();
+        path
+    }
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sscli-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn render_writes_jpeg_and_png_and_rejects_transparent_jpeg() {
+        let dir = temp("render");
+        let input = design(&dir);
+        render_cmd(&input, &dir.join("a.jpg"), 40.0, 92, false, false).unwrap();
+        render_cmd(&input, &dir.join("b.png"), 40.0, 92, true, true).unwrap();
+        assert_eq!(&std::fs::read(dir.join("a.jpg")).unwrap()[..2], b"\xFF\xD8");
+        let png = image::load_from_memory(&std::fs::read(dir.join("b.png")).unwrap()).unwrap().to_rgba8();
+        assert_eq!(png.get_pixel(1, 1)[3], 0, "transparent page");
+        assert!(render_cmd(&input, &dir.join("c.jpg"), 40.0, 92, true, false).is_err());
+        assert!(render_cmd(&input, &dir.join("c.bmp"), 40.0, 92, false, false).is_err());
+        assert!(render_cmd(&input, &dir.join("c.png"), 5000.0, 92, false, false).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dimensions_honors_layer_exclusion_and_unknown_layers_fail() {
+        let dir = temp("dims");
+        let input = design(&dir);
+        dimensions_cmd(&input, &dir.join("d.jpg"), 30.0, 90, true, Some("pieces".into()), &["overlay".into()], 0.05, &fonts()).unwrap();
+        assert!(std::fs::metadata(dir.join("d.jpg")).unwrap().len() > 500);
+        let err = dimensions_cmd(&input, &dir.join("e.jpg"), 30.0, 90, false, None, &["nope".into()], 0.05, &fonts()).unwrap_err();
+        assert!(err.to_string().contains("no layer named"), "{err}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn kit_export_creates_every_expected_file() {
+        let dir = temp("kit");
+        let input = design(&dir);
+        let out = dir.join("kits");
+        kit_export_cmd(&input, &out, "Hearts", KitKindArg::Kit, 30.0, 90, false, None, &[], Some(&fonts())).unwrap();
+        for name in ["Hearts_Kit.svg", "Hearts_Kit.jpg", "Hearts_Dimensions.jpg"] {
+            assert!(std::fs::metadata(out.join(name)).unwrap().len() > 100, "{name}");
+        }
+        let paper = dir.join("paper");
+        kit_export_cmd(&input, &paper, "Hearts", KitKindArg::Paper, 30.0, 90, false, None, &[], None).unwrap();
+        for name in ["Hearts_Paper.svg", "Hearts_Paper.jpg"] {
+            assert!(std::fs::metadata(paper.join(name)).unwrap().len() > 100, "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&paper).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,6 +1,10 @@
 # Project Status
 
-A snapshot of what has been verified and how. Last updated with the UI overhaul in
+A snapshot of what has been verified and how. Last updated with the production
+export set: a raster renderer (`ss-formats::raster`, JPEG/PNG at a chosen DPI), the
+**Dimension Sheet** (`ss-formats::dimension_sheet`), the **Kit Package** export
+(`ss-formats::kit`), the `ss-cli render`, `dimensions` and `kit-export` commands, the
+matching File-menu dialogs in `ss-app`, and tool-specific mouse cursors. Before that, the UI overhaul in
 `ss-app`: **Design | Send** mode tabs at the right of the tab bar, a Quick-Access bar,
 a left tool icon rail, a right icon dock with a single drawer (all drawers closed on
 launch), American English throughout, and `Fill interior holes` now off by default.
@@ -22,6 +26,8 @@ moved from `silhouette-studio` to `shadowbox-studio` XDG directories on first la
 | Compound paths & hole editing | Working | `Make Compound Path` (`Ctrl+E`) / `Release Compound Path` (`Ctrl+Shift+E`) from the Object menu, right-click menu and Properties; deleting a point of a 3-point hole removes the hole; unit-tested in `ss-geom` and `ss-doc` |
 | Cross-tab clipboard, per-layer SVG | Working | `Workspace` clipboard keeps geometry, paints, cut action and layer name across tabs; SVG export writes one `<g id="layer">` per layer with explicit `fill`/`stroke`; unit-tested in `ss-app` and `ss-formats` |
 | Multi-tab documents | Working | `ss-app::workspace` (`Workspace`, `DocumentTab`): per-tab editor, paths, viewport and mat; open-into-tab / replace blank Untitled; dirty close and quit prompts; unit-tested without a display |
+| Image, Dimension Sheet & Kit export | Working (CLI exercised; dialogs not seen live) | `ss-formats::raster` renders solid/gradient/pattern fills, even-odd/non-zero rules, dashed strokes, groups, text, cropped/adjusted images and the page background to JPEG/PNG (11 tests); `dimension_sheet` builds one labeled piece per slot (`5"X5.75"`, or `5"X5" ALL 4 PIECES` when grouped, quarter-inch rounding, layer/object exclusion; 9 tests); `kit` writes `<Name>_Kit.svg/.jpg/_Dimensions.jpg` or `<Name>_Paper.svg/.jpg` atomically (4 tests); `ss-cli` unit tests cover all three commands |
+| Tool cursors | Working (unit-tested mapping) | `ss-app::cursors` maps tool and drag state to cursors (crosshair for drawing/Knife/Eraser/Magic Wand, I-beam for Text, Grab/Grabbing for Select/Edit Points/panning/Send, resize cursors on selection and crop handles; 6 tests) |
 | `.studio3` / `.studio` reading | Stable | 178 real-world and 39 stock files parsed; gradients, patterns, strokes, and thumbnail fidelity verified against embedded previews |
 | `.craft` read/write | Working | Round-trip tests; checked against the companion project's own code |
 | SVG / DXF | Stable | Round-trip tests |
@@ -100,6 +106,7 @@ mode, and double-clicking again returns to Select.
   enumeration runs.
 - Magic Wand tests (`ss-geom`): dark blue vs black and dark outlines vs warm yellow/orange stay separate at the default tolerance of 10, chalk shading joins at a looser tolerance, alpha counts as a difference, `3x3 Average` selects a grainy page that `Point Sample` fragments, and an explicit target color drives the selection. `ss-app`: tolerance changes re-evaluate every recorded click (Add/Replace) without losing the selection, the eyedropper fixes the color for one click, and clicks are forgotten with the selection. `ss-config`: legacy `silhouette-studio` directories move once and never overwrite existing data.
 - Image Effects, fill-holes and contour tests: `ss-geom` (70 tests) covers small pinholes filling while large outline rings stay hollow, the inclusive hole limit with the exterior never filled, multi-contour traces with no stray segment or border overshoot, shapes touching the border closing on it, and `adjust_rgba` (identity, grayscale, contrast/brightness, alpha untouched, clamping). `ss-doc` (32 tests): adjustments + crop + `consumed_mask` survive `extract_to_layer` and undo/redo with the mask staying one byte per pixel, live slider edits commit as one undo step, the adjusted-RGBA cache hits/misses/shares with snapshots, and adjustments round-trip through the native file (identity is not written). `ss-app` (39 tests, including shell state defaults, drawer/mode toggles leaving undo history alone, `Fill interior holes` defaulting off, and a scan that keeps British spellings out of the UI sources): the crop rectangle maths (handles, new drags, minimum span), crop Apply/Cancel/Reset history, adjustments changing the wand selection, tracer raster and canvas texture while the clicks are kept, and crop + adjustments + extraction staying aligned through undo/redo.
+- Export tests: `ss-formats` (45 unit tests; raster 11, dimension_sheet 9, kit 4), `ss-app` (49 tests; cursors 6, export_dialogs 4) and `ss-cli` (3 unit tests for `render`, `dimensions`, `kit-export`). A CLI run on a sample design produced the expected labels and the `_Kit`/`_Dimensions`/`_Paper` files.
 - `cargo clippy --workspace --all-targets -- -D warnings`: no warnings.
 - Smoke launch of `target/debug/shadowbox-studio` under `xvfb-run` with a seeded legacy `silhouette-studio` config dir ran 12 s until the timeout (exit 124) and moved the settings to `shadowbox-studio/`. The eyedropper, swatch and live slider were not clicked in a live window.
 - Headless smoke launch of the Design/Send shell overhaul under `xvfb-run` (isolated XDG dirs) ran 8–12 s without a panic or log output. Xvfb screenshots came back blank, so the rail icons, dock, drawer, Quick-Access bar and Send mode were not seen rendered; they were exercised by unit tests only (see the QA checklist).
@@ -143,6 +150,8 @@ Run by hand under Xvfb with a debug build:
 - group by color (images stay out of the groups);
 - send to the virtual cutter with registration; the tool path lines up with
   the design and is clipped to the mark area.
+
+Known limits of the new exports: registration marks and the cut border are not drawn in the JPEG/PNG renders; Dimension Sheet labels use Arial (or the fallback sans face) through `ss-text`, so `ss-cli dimensions` and `kit-export` need installed system fonts. The new export dialogs and tool cursors were not seen in a live window: only a headless smoke launch (exit 124 at the timeout, no panic) and the CLI runs were done.
 
 Not checked: the actions that open a file picker (*Place image…*, *Choose
 image…*, *Export Craft project…*), because the portal dialog cannot be driven

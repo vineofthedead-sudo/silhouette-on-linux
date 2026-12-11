@@ -9,6 +9,7 @@ use ss_geom::{Affine, Point, Vec2};
 use ss_geom::offset::Join;
 
 use crate::canvas::{ACTUAL_SIZE_ZOOM, Canvas, Tool, tool_key};
+use crate::export_dialogs::{ExportDialog, ImageDialog, KitDialog, Outcome, SheetDialog};
 use crate::icons;
 use crate::mock_send::MockSendPanel;
 use crate::panels;
@@ -40,6 +41,10 @@ pub enum Action {
     ExportSvg,
     ExportDxf,
     ExportCraft,
+    /// File → Export Image (JPEG / PNG)…
+    ExportImage,
+    ExportSheet,
+    ExportKit,
     PlaceImage,
     SetBackground,
     ClearBackground,
@@ -122,6 +127,8 @@ pub struct StudioApp {
     fonts: Option<(ss_text::FontLibrary, Vec<String>)>,
     last_text: TextData,
     about: bool,
+    /// Open Export Image / Dimension Sheet / Kit Package dialog.
+    export_dialog: Option<ExportDialog>,
     last_title: String,
     /// Workflow mode and the open right-dock drawer; never part of the document.
     shell: ShellState,
@@ -199,6 +206,7 @@ impl StudioApp {
             fonts: None,
             last_text: TextData { font_family: "DejaVu Sans".into(), ..TextData::default() },
             about: false,
+            export_dialog: None,
             last_title: String::new(),
             shell: ShellState::default(),
             lock_aspect: true,
@@ -507,6 +515,9 @@ impl StudioApp {
             Action::ExportSvg => self.export("svg", "SVG"),
             Action::ExportDxf => self.export("dxf", "DXF"),
             Action::ExportCraft => self.export("craft", "Craft project"),
+            Action::ExportImage => self.export_dialog = Some(ExportDialog::Image(ImageDialog::default())),
+            Action::ExportSheet => self.export_dialog = Some(ExportDialog::Sheet(SheetDialog::new(&self.ws.tab().editor.doc))),
+            Action::ExportKit => self.export_dialog = Some(ExportDialog::Kit(KitDialog::new(self.ws.tab().stem()))),
             Action::PlaceImage => self.place_image(),
             Action::SetBackground => {
                 if let Some(path) = rfd::FileDialog::new().set_title("Background image").add_filter("Images", IMAGE_EXTENSIONS).pick_file() {
@@ -775,6 +786,10 @@ impl StudioApp {
                 item(ui, "Export SVG…", Action::ExportSvg, true, actions);
                 item(ui, "Export DXF…", Action::ExportDxf, true, actions);
                 item(ui, "Export Craft project…", Action::ExportCraft, true, actions);
+                ui.separator();
+                item(ui, "Export Image (JPEG / PNG)…", Action::ExportImage, true, actions);
+                item(ui, "Export Dimension Sheet…", Action::ExportSheet, true, actions);
+                item(ui, "Export Kit Package…", Action::ExportKit, true, actions);
                 ui.separator();
                 item(ui, "Close tab", Action::CloseActiveTab, true, actions);
                 item(ui, "Quit", Action::Quit, true, actions);
@@ -1123,6 +1138,7 @@ impl StudioApp {
             }
         }
         self.text_dialog(ctx);
+        self.export_dialogs(ctx);
         if self.about {
             let r = egui::Modal::new(egui::Id::unique("about")).show(ctx, |ui| {
                 ui.heading("Shadowbox Studio");
@@ -1135,6 +1151,79 @@ impl StudioApp {
                 self.about = false;
             }
         }
+    }
+
+    fn export_dialogs(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.export_dialog.take() else { return };
+        let has_background = self.ws.tab().editor.doc.background.is_some();
+        let mut outcome = Outcome::Open;
+        let modal = egui::Modal::new(egui::Id::unique("export-dialog")).show(ctx, |ui| {
+            outcome = match &mut dlg {
+                ExportDialog::Image(d) => d.ui(ui, has_background),
+                ExportDialog::Sheet(d) => d.ui(ui),
+                ExportDialog::Kit(d) => d.ui(ui),
+            };
+        });
+        if modal.should_close() {
+            outcome = Outcome::Cancel;
+        }
+        match outcome {
+            Outcome::Open => self.export_dialog = Some(dlg),
+            Outcome::Cancel => {}
+            Outcome::PickFolder => {
+                if let ExportDialog::Kit(k) = &mut dlg
+                    && let Some(dir) = rfd::FileDialog::new().set_title("Choose the kit folder").pick_folder()
+                {
+                    k.dir = Some(dir);
+                }
+                self.export_dialog = Some(dlg);
+            }
+            // Cancelling the file dialog returns to the options.
+            Outcome::Export => self.export_dialog = self.run_export(dlg),
+        }
+    }
+
+    /// Runs the confirmed export. Returns the dialog when the user backed out of the file dialog.
+    fn run_export(&mut self, dlg: ExportDialog) -> Option<ExportDialog> {
+        let doc = self.ws.tab().editor.doc.clone();
+        let stem = self.ws.tab().stem();
+        let pick = |title: &str, name: String, format: ss_formats::raster::ImageFormat| {
+            let mut path = rfd::FileDialog::new().set_title(title).add_filter("Image", &[format.extension(), if format == ss_formats::raster::ImageFormat::Jpeg { "jpeg" } else { "png" }]).set_file_name(name).save_file()?;
+            if ss_formats::raster::ImageFormat::from_path(&path) != Some(format) {
+                path.set_extension(format.extension());
+            }
+            Some(path)
+        };
+        match &dlg {
+            ExportDialog::Image(d) => {
+                let Some(path) = pick("Export Image", format!("{stem}.{}", d.format.extension()), d.format) else { return Some(dlg) };
+                self.status = match ss_formats::raster::export_image(&doc, &path, &d.raster_options(), d.quality) {
+                    Ok(()) => format!("Exported {}", display_name(&path)),
+                    Err(e) => format!("Export failed: {e}"),
+                };
+            }
+            ExportDialog::Sheet(d) => {
+                let Some(path) = pick("Export Dimension Sheet", format!("{stem}_Dimensions.{}", d.format.extension()), d.format) else { return Some(dlg) };
+                let opts = d.options();
+                let (dpi, quality) = (d.dpi, d.quality);
+                let result = ss_formats::dimension_sheet::export_sheet(&doc, &path, &opts, &self.fonts().0, dpi, quality);
+                self.status = match result {
+                    Ok(()) => format!("Exported {}", display_name(&path)),
+                    Err(e) => format!("Export failed: {e}"),
+                };
+            }
+            ExportDialog::Kit(d) => {
+                let Some(dir) = d.dir.clone() else { return Some(dlg) };
+                let opts = d.options();
+                let fonts = (opts.kind == ss_formats::kit::KitKind::Kit).then(|| &self.fonts().0);
+                let result = ss_formats::kit::export_kit(&doc, &dir, &opts, fonts);
+                self.status = match result {
+                    Ok(files) => format!("Exported {} kit files to {}", files.len(), dir.display()),
+                    Err(e) => format!("Export failed: {e}"),
+                };
+            }
+        }
+        None
     }
 
     fn text_dialog(&mut self, ctx: &egui::Context) {
@@ -1352,6 +1441,8 @@ mod tests {
             ("quick_bar.rs", include_str!("quick_bar.rs")),
             ("shell.rs", include_str!("shell.rs")),
             ("icons.rs", include_str!("icons.rs")),
+            ("cursors.rs", include_str!("cursors.rs")),
+            ("export_dialogs.rs", include_str!("export_dialogs.rs")),
         ];
         for (name, src) in sources {
             // Built at run time so this test does not match itself.

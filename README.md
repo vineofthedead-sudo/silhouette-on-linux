@@ -59,7 +59,11 @@ protocol — no Windows, no Wine, no virtual machine.
 | Rhinestones | ❌ Not yet implemented | |
 | Design store / cloud library | ❌ Not planned | Local files only, by design |
 | Virtual cutter & tool-path preview | ✅ Implemented | Test jobs without hardware; simulated strokes shown on the canvas |
-| `ss-cli` batch tools | ✅ Implemented | `devices`, `probe`, `inspect`, `convert`, `batch`, `fonts`, `text`, `send` |
+| Image export (JPEG / PNG) | ✅ Implemented | File → *Export Image…*; DPI, JPEG quality, transparent PNG, optional page background |
+| Dimension Sheet | ✅ Implemented | File → *Export Dimension Sheet…*; each piece gets a label such as `5"X5.75"` above it (or `5"X5" ALL 4 PIECES` when identical pieces are grouped); choose layers and objects, quarter-inch rounding |
+| Kit Package export | ✅ Implemented | File → *Export Kit Package…*; writes `<Name>_Kit.svg`, `<Name>_Kit.jpg` and `<Name>_Dimensions.jpg` (or `<Name>_Paper.svg` and `.jpg`) |
+| Tool cursors | ✅ Implemented | Crosshair for drawing tools, I-beam for Text, hand for Select/Edit Points, panning and Send, resize cursors on handles |
+| `ss-cli` batch tools | ✅ Implemented | `devices`, `probe`, `inspect`, `convert`, `batch`, `fonts`, `text`, `send`, `render`, `dimensions`, `kit-export` |
 
 See [STATUS.md](STATUS.md) for what has been verified and how, and
 [ROADMAP.md](ROADMAP.md) for known limitations and the next milestones.
@@ -208,6 +212,10 @@ ss-cli convert design.studio3 design.craft       # Studio_to_SVG project
 ss-cli batch ~/designs --to svg -r -o ~/svg      # convert a whole folder
 ss-cli fonts                                     # font families for text
 ss-cli text "Hello\nWorld" --font "Liberation Sans" --size 25 --bold -o hello.svg
+ss-cli render design.studio3 -o design.jpg --dpi 200 --quality 90   # JPEG/PNG by extension
+ss-cli render design.studio3 -o design.png --transparent            # transparent PNG
+ss-cli dimensions design.studio3 -o sheet.jpg --group-repeats --exclude-layer Background
+ss-cli kit-export design.studio3 --out-dir out --name Fox --kind kit    # or --kind paper
 ss-cli send design.studio3 --to usb              # cut on the first cutter
 ss-cli send design.studio3 --to virtual          # simulate a job
 ss-cli send design.studio3 --dry-run             # just encode and print stats

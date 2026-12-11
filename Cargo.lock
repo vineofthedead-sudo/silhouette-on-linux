@@ -3788,6 +3788,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "epaint_default_fonts",
+ "image",
  "serde_json",
  "ss-device",
  "ss-doc",
@@ -3837,6 +3839,7 @@ dependencies = [
  "dxf",
  "epaint_default_fonts",
  "flate2",
+ "image",
  "png",
  "serde",
  "serde_json",
@@ -3844,6 +3847,7 @@ dependencies = [
  "ss-geom",
  "ss-text",
  "thiserror 2.0.21",
+ "tiny-skia",
  "usvg",
 ]
 

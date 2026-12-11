@@ -3,7 +3,10 @@
 //! (read/write).
 
 pub mod craft;
+pub mod dimension_sheet;
 pub mod dxf_io;
+pub mod kit;
+pub mod raster;
 pub mod studio;
 pub mod svg;
 

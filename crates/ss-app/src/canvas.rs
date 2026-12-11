@@ -15,6 +15,7 @@ use ss_geom::tools::{self as geom_tools, BrushShape};
 use ss_geom::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 
 use crate::app::Action;
+use crate::cursors::{CursorState, Target, cursor_icon, drag_axis, handle_axis};
 pub use ss_doc::Tool;
 use ss_doc::CuttingMat;
 
@@ -768,6 +769,68 @@ impl Canvas {
         }
     }
 
+    /// The crop handle (index into `HANDLES`) under screen point `s`, for the crop rectangle
+    /// `pending` (UV of the whole image) of an image placed at `full_rect` with `transform`.
+    fn crop_handle_hit(&self, full_rect: Rect, pending: [f64; 4], transform: Affine, origin: Pos2, s: Pos2) -> Option<usize> {
+        HANDLES.iter().position(|&(fx, fy)| {
+            let local = Point::new(
+                full_rect.x0 + full_rect.width() * (pending[0] + (pending[2] - pending[0]) * fx),
+                full_rect.y0 + full_rect.height() * (pending[1] + (pending[3] - pending[1]) * fy),
+            );
+            self.view.to_screen(origin, transform * local).distance(s) <= PICK_PX as f32 + 3.0
+        })
+    }
+
+    /// What the cursor is over, or what an active drag holds, for choosing the mouse cursor.
+    fn cursor_target(&self, editor: &Editor, tool: Tool, origin: Pos2, hover: Option<Pos2>) -> Target {
+        if let Some(cid) = self.crop_image {
+            let Some(o) = editor.doc.find(cid) else { return Target::Nothing };
+            let ObjectKind::Image(img) = &o.kind else { return Target::Nothing };
+            let pending = self.crop_pending.unwrap_or_else(|| img.crop_uv());
+            return match self.crop_drag {
+                Some(CropDrag::Handle(i)) => Target::Resize(handle_axis(i)),
+                Some(CropDrag::New { .. }) => Target::CropArea,
+                None => match hover.and_then(|s| self.crop_handle_hit(img.placement(), pending, o.transform, origin, s)) {
+                    Some(i) => Target::Resize(handle_axis(i)),
+                    None => Target::CropArea,
+                },
+            };
+        }
+        if self.node_drag.is_some() {
+            return Target::Node;
+        }
+        match self.drag {
+            Drag::Move { .. } => return Target::Movable,
+            Drag::Scale { anchor, start, sx_on, sy_on } => return Target::Resize(drag_axis((anchor.x, anchor.y), (start.x, start.y), sx_on, sy_on)),
+            Drag::Rotate { .. } => return Target::Rotate,
+            _ => {}
+        }
+        let Some(s) = hover else { return Target::Nothing };
+        let tol = PICK_PX / f64::from(self.view.zoom);
+        match tool {
+            Tool::Select => {
+                match self.bounds_of(&editor.selection).and_then(|b| self.handle_at(origin, b, s)) {
+                    Some(Handle::Scale(i)) => Target::Resize(handle_axis(i)),
+                    Some(Handle::Rotate) => Target::Rotate,
+                    None => {
+                        let p = self.view.to_doc(origin, s);
+                        if self.pick(editor, p, tol).is_some() { Target::Movable } else { Target::Nothing }
+                    }
+                }
+            }
+            Tool::EditPoints => {
+                let p = self.view.to_doc(origin, s);
+                let on_node = Self::sole_path(editor).is_some_and(|(id, m)| {
+                    let inv = m.inverse();
+                    let selected = self.selected_node.filter(|(sid, _)| *sid == id).map(|(_, n)| n);
+                    editor.path_nodes(id).is_some_and(|nodes| nodes.pick(inv * p, tol * inv.determinant().abs().sqrt(), selected).is_some())
+                });
+                if on_node { Target::Node } else { Target::Nothing }
+            }
+            _ => Target::Nothing,
+        }
+    }
+
     fn handle_at(&self, origin: Pos2, b: Rect, s: Pos2) -> Option<Handle> {
         let top = self.view.to_screen(origin, Point::new(b.center().x, b.y0));
         if (top - vec2(0.0, ROTATE_OFFSET)).distance(s) <= HANDLE_HALF + 3.0 {
@@ -819,7 +882,8 @@ impl Canvas {
                 self.view.offset += scroll;
             }
         }
-        let panning = resp.dragged_by(PointerButton::Middle) || (space && !typing && resp.dragged_by(PointerButton::Primary));
+        let panning = resp.dragged_by(PointerButton::Middle)
+            || ((space && !typing || self.view_only) && resp.dragged_by(PointerButton::Primary));
         if panning {
             self.auto_fit = None;
             self.view.offset += resp.drag_delta();
@@ -906,14 +970,7 @@ impl Canvas {
                         && resp.drag_started_by(PointerButton::Primary)
                         && let Some(ps) = press
                     {
-                        let hit = HANDLES.iter().enumerate().find_map(|(i, &(fx, fy))| {
-                            let local = Point::new(
-                                full_rect.x0 + full_rect.width() * (pending[0] + (pending[2] - pending[0]) * fx),
-                                full_rect.y0 + full_rect.height() * (pending[1] + (pending[3] - pending[1]) * fy),
-                            );
-                            let p = self.view.to_screen(origin, transform * local);
-                            (p.distance(ps) <= PICK_PX as f32 + 3.0).then_some(i)
-                        });
+                        let hit = self.crop_handle_hit(full_rect, pending, transform, origin, ps);
                         self.crop_drag = match (hit, press_doc) {
                             (Some(idx), _) => Some(CropDrag::Handle(idx)),
                             (None, Some(pd)) => Some(CropDrag::New { anchor: to_uv(pd), prior: pending }),
@@ -960,6 +1017,18 @@ impl Canvas {
                 }
             }
             }
+        }
+
+        if resp.hovered() || resp.dragged() {
+            let state = CursorState {
+                tool,
+                view_only: self.view_only,
+                space_held: space && !typing,
+                panning,
+                dragging: resp.dragged_by(PointerButton::Primary),
+                target: self.cursor_target(editor, tool, origin, resp.hover_pos()),
+            };
+            ui.ctx().set_cursor_icon(cursor_icon(state));
         }
 
         self.paint(&painter, rect, origin, editor, settings, tool, tool_state.gesture());

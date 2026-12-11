@@ -2,6 +2,8 @@
 
 mod app;
 mod canvas;
+mod cursors;
+mod export_dialogs;
 mod icons;
 mod mock_send;
 mod panels;
