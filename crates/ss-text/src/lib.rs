@@ -8,7 +8,11 @@
 use ab_glyph::{Font, FontRef, GlyphId, OutlineCurve};
 use fontdb::{Database, Family, Query, Style, Weight};
 use ss_doc::TextData;
-use ss_geom::{BezPath, Point};
+use ss_geom::along::PathSampler;
+use ss_geom::{Affine, BezPath, Point};
+
+/// How finely a text guide curve is followed, mm.
+const PATH_TOLERANCE_MM: f64 = 0.005;
 
 /// Slant used when an italic is requested but the family has no italic face.
 const SYNTHETIC_ITALIC_DEG: f64 = 12.0;
@@ -50,6 +54,8 @@ pub struct TextLayout {
     pub height_mm: f64,
     /// Characters the font has no glyph for (whitespace excluded).
     pub missing_glyphs: usize,
+    /// Text on a path: glyphs left out because they ran past the end of the curve.
+    pub overflow_glyphs: usize,
 }
 
 pub struct FontLibrary {
@@ -141,7 +147,14 @@ impl FontLibrary {
             })
             .flatten()
             .ok_or_else(unreadable)?;
-        Ok(TextLayout { outlines: laid.path, face, width_mm: laid.width, height_mm: laid.height, missing_glyphs: laid.missing })
+        Ok(TextLayout {
+            outlines: laid.path,
+            face,
+            width_mm: laid.width,
+            height_mm: laid.height,
+            missing_glyphs: laid.missing,
+            overflow_glyphs: laid.overflow,
+        })
     }
 }
 
@@ -150,15 +163,66 @@ struct Laid {
     width: f64,
     height: f64,
     missing: usize,
+    overflow: usize,
+}
+
+/// Text along `TextData::path`: every glyph is centered on its stretch of the guide curve and
+/// turned to follow it. Glyphs that would run past the end of the curve are left out and counted.
+fn outline_on_path(font: &impl Font, t: &TextData, tp: &ss_doc::TextPath, oblique: bool) -> Laid {
+    let upem = f64::from(font.units_per_em().unwrap_or(1000.0));
+    let s = t.size_mm / upem;
+    let skew = if oblique { SYNTHETIC_ITALIC_DEG.to_radians().tan() } else { 0.0 };
+    let mut out = Laid { path: BezPath::new(), width: 0.0, height: 0.0, missing: 0, overflow: 0 };
+    let Some(sampler) = PathSampler::new(&tp.guide, PATH_TOLERANCE_MM) else {
+        out.overflow = t.text.chars().filter(|c| !c.is_whitespace()).count();
+        return out;
+    };
+    let sampler = if tp.flip { sampler.reversed() } else { sampler };
+    let text: String = t.text.lines().collect::<Vec<_>>().join(" ");
+    let mut caret = tp.start_offset_mm;
+    let mut prev: Option<GlyphId> = None;
+    for ch in text.chars() {
+        let gid = font.glyph_id(ch);
+        if gid.0 == 0 && !ch.is_whitespace() {
+            out.missing += 1;
+        }
+        if let Some(p) = prev {
+            caret += f64::from(font.kern_unscaled(p, gid)) * s + t.letter_spacing_mm;
+        }
+        let adv = f64::from(font.h_advance_unscaled(gid)) * s;
+        if let Some(o) = font.outline(gid) {
+            match sampler.sample(caret + adv / 2.0) {
+                Some((at, dir)) => {
+                    let place = Affine::translate(at.to_vec2()) * Affine::rotate(dir.y.atan2(dir.x));
+                    let map = |p: ab_glyph::Point| {
+                        let (x, y) = (f64::from(p.x), f64::from(p.y));
+                        place * Point::new((x + skew * y) * s - adv / 2.0, -y * s - tp.vertical_offset_mm)
+                    };
+                    append_curves(&mut out.path, &o.curves, map);
+                }
+                None => out.overflow += 1,
+            }
+        }
+        caret += adv;
+        prev = Some(gid);
+    }
+    out.width = caret - tp.start_offset_mm;
+    if !out.path.elements().is_empty() {
+        out.height = ss_geom::Shape::bounding_box(&out.path).height();
+    }
+    out
 }
 
 fn outline_text(font: &impl Font, t: &TextData, oblique: bool) -> Laid {
+    if let Some(tp) = &t.path {
+        return outline_on_path(font, t, tp, oblique);
+    }
     let upem = f64::from(font.units_per_em().unwrap_or(1000.0));
     let s = t.size_mm / upem;
     let ascent = f64::from(font.ascent_unscaled());
     let line_h = f64::from(font.height_unscaled() + font.line_gap_unscaled()) * s * t.line_spacing.max(0.0);
     let skew = if oblique { SYNTHETIC_ITALIC_DEG.to_radians().tan() } else { 0.0 };
-    let mut out = Laid { path: BezPath::new(), width: 0.0, height: 0.0, missing: 0 };
+    let mut out = Laid { path: BezPath::new(), width: 0.0, height: 0.0, missing: 0, overflow: 0 };
     let lines: Vec<&str> = t.text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
     for (row, line) in lines.iter().enumerate() {
         let baseline = ascent * s + row as f64 * line_h;
@@ -291,6 +355,56 @@ mod tests {
         let laid = l.layout(&TextData { size_mm: em, ..text("H", "Hack") }).unwrap();
         // Single-line layout height is ascent + descent.
         assert!((laid.height_mm - 10.0).abs() < 1e-9, "{}", laid.height_mm);
+    }
+
+    #[test]
+    fn text_follows_a_path_and_reports_overflow() {
+        let l = lib();
+        let straight = l.layout(&text("HHHH", "Hack")).unwrap();
+        // Along a straight horizontal line the glyphs land where straight layout puts them,
+        // shifted so the baseline sits on the line.
+        let mut line = BezPath::new();
+        line.move_to((0.0, 50.0));
+        line.line_to((200.0, 50.0));
+        let mut on = TextData { path: Some(ss_doc::TextPath::new(line.clone())), ..text("HHHH", "Hack") };
+        let laid = l.layout(&on).unwrap();
+        let (a, b) = (straight.outlines.bounding_box(), laid.outlines.bounding_box());
+        assert!((a.width() - b.width()).abs() < 1e-6 && (a.height() - b.height()).abs() < 1e-6, "{a:?} {b:?}");
+        assert!((b.y1 - 50.0).abs() < 1e-6, "H stands on the line: {b:?}");
+        assert!((b.x0 - a.x0).abs() < 1e-6);
+        assert_eq!(laid.overflow_glyphs, 0);
+
+        // Start offset slides the text along; vertical offset lifts it off the line.
+        on.path.as_mut().unwrap().start_offset_mm = 20.0;
+        on.path.as_mut().unwrap().vertical_offset_mm = 3.0;
+        let moved = l.layout(&on).unwrap().outlines.bounding_box();
+        assert!((moved.x0 - b.x0 - 20.0).abs() < 1e-6 && (moved.y1 - 47.0).abs() < 1e-6, "{moved:?}");
+
+        // Flipping runs the text right to left upside down, below the line.
+        on.path.as_mut().unwrap().vertical_offset_mm = 0.0;
+        on.path.as_mut().unwrap().start_offset_mm = 0.0;
+        on.path.as_mut().unwrap().flip = true;
+        let flipped = l.layout(&on).unwrap().outlines.bounding_box();
+        assert!((flipped.y0 - 50.0).abs() < 1e-6 && flipped.x1 <= 200.0 + 1e-6 && flipped.x1 > 190.0, "{flipped:?}");
+
+        // Glyphs past the end of a short curve are left out and counted.
+        let mut short = BezPath::new();
+        short.move_to((0.0, 0.0));
+        short.line_to((12.0, 0.0));
+        let cut = l.layout(&TextData { path: Some(ss_doc::TextPath::new(short)), ..text("HHHH", "Hack") }).unwrap();
+        assert!(cut.overflow_glyphs >= 1 && cut.overflow_glyphs < 4, "{}", cut.overflow_glyphs);
+
+        // Around a circle every glyph stays at the same distance from the center.
+        let circle = ss_geom::kurbo::Circle::new((0.0, 0.0), 40.0).to_path(1e-6);
+        let ring = l.layout(&TextData { path: Some(ss_doc::TextPath::new(circle)), ..text("HELLO WORLD", "Hack") }).unwrap();
+        assert_eq!(ring.overflow_glyphs, 0);
+        assert_eq!(ops::subpaths(&ring.outlines).len(), ops::subpaths(&l.layout(&text("HELLOWORLD", "Hack")).unwrap().outlines).len());
+        for sub in ops::subpaths(&ring.outlines) {
+            let c = sub.bounding_box().center();
+            let r = c.to_vec2().hypot();
+            // A circle runs clockwise on screen, so the letters stand on its outside, reading left to right over the top.
+            assert!(r > 40.0 && r < 50.0, "glyph pieces sit just outside the circle: {r}");
+        }
     }
 
     #[test]

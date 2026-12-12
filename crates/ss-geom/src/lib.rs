@@ -5,12 +5,15 @@
 //! polygons, run the polygon operation, then optionally refit cubic Beziers.
 
 pub mod adjust;
+pub mod along;
 pub mod boolean;
 pub mod fit;
 pub mod flatten;
+pub mod nest;
 pub mod nodes;
 pub mod offset;
 pub mod ops;
+pub mod shapes;
 pub mod tools;
 pub mod trace;
 pub mod triangulate;

@@ -7,20 +7,31 @@ pub enum Tool {
     EditPoints,
     Line,
     Rectangle,
+    RoundedRect,
     Ellipse,
+    Polygon,
     Polyline,
+    Pen,
     Freehand,
     Text,
     Knife,
     Eraser,
     MagicWand,
+    StyleEyedropper,
 }
 
 impl Tool {
-    pub const ALL: [Self; 11] = [
-        Self::Select, Self::EditPoints, Self::Line, Self::Rectangle, Self::Ellipse,
-        Self::Polyline, Self::Freehand, Self::Text, Self::Knife, Self::Eraser, Self::MagicWand,
+    /// In tool-rail order; [`Tool::starts_group`] marks where a divider goes.
+    pub const ALL: [Self; 15] = [
+        Self::Select, Self::EditPoints,
+        Self::Line, Self::Rectangle, Self::RoundedRect, Self::Ellipse, Self::Polygon, Self::Polyline, Self::Pen, Self::Freehand, Self::Text,
+        Self::Knife, Self::Eraser, Self::MagicWand, Self::StyleEyedropper,
     ];
+
+    /// The first tool of the drawing group and of the cutting/picking group.
+    pub fn starts_group(self) -> bool {
+        matches!(self, Self::Line | Self::Knife)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -28,13 +39,17 @@ impl Tool {
             Self::EditPoints => "Edit Points",
             Self::Line => "Line",
             Self::Rectangle => "Rectangle",
+            Self::RoundedRect => "Rounded Rectangle",
             Self::Ellipse => "Ellipse",
+            Self::Polygon => "Polygon / Star",
             Self::Polyline => "Polyline",
+            Self::Pen => "Pen",
             Self::Freehand => "Freehand",
             Self::Text => "Text",
             Self::Knife => "Knife",
             Self::Eraser => "Eraser",
             Self::MagicWand => "Magic Wand",
+            Self::StyleEyedropper => "Style Eyedropper",
         }
     }
 
@@ -44,6 +59,10 @@ impl Tool {
             Self::EditPoints => "Drag points or blue handles; click a line to add a point; Delete or double-click a point removes it; double-click empty space to leave",
             Self::Line => "Drag to draw a line; Shift snaps to 45°",
             Self::Rectangle => "Drag to draw a rectangle; Shift for a square",
+            Self::RoundedRect => "Drag to draw a rectangle with round corners; Shift for a square; corner radius is under Tool Options",
+            Self::Polygon => "Drag out from the center; Shift keeps a corner pointing up; sides and star shape are under Tool Options",
+            Self::Pen => "Click for a corner, drag for a smooth curve; click the first point to close; Enter, Esc or double-click finishes",
+            Self::StyleEyedropper => "Click a shape to copy its fill, line color and dashes onto the selection, or onto new shapes when nothing is selected",
             Self::Ellipse => "Drag to draw an ellipse; Shift for a circle",
             Self::Polyline => "Click to add points; click the first point to close, double-click or Enter to finish",
             Self::Freehand => "Drag to draw; end near the start to close the shape",

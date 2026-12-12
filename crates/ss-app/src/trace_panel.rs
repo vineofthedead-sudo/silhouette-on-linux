@@ -1418,7 +1418,7 @@ mod tests {
                                 ui.separator();
                                 tp.ui(ui, &mut ed, layer, &mut canvas, &mut status);
                             }
-                            DockPanel::Replicate => crate::panels::replicate(ui, &mut ed, ss_config::Units::Mm, &mut status),
+                            DockPanel::Replicate => crate::panels::replicate(ui, &mut ed, ss_config::Units::Mm, &mut crate::panels::NestOptions::default(), &mut status),
                             DockPanel::Layers => crate::panels::layers(ui, &mut ed, &mut active),
                             DockPanel::ToolOptions => canvas.edit_points_ui(ui, &mut ed, &mut status),
                         }

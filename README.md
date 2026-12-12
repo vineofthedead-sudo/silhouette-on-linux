@@ -24,16 +24,20 @@ protocol — no Windows, no Wine, no virtual machine.
 | Feature area | Status | Notes |
 |---|---|---|
 | Design canvas (pan, zoom, grid, snap, cut border) | ✅ Implemented | |
-| Drawing tools (select, edit points, rectangle, ellipse, line, polyline, freehand) | ✅ Implemented | Freehand input is fitted to smooth Béziers; Edit Points supports live node/handle dragging, insertion, deletion, Break Path, Corner/Smooth, Make Flat/Curve, and Simplify |
+| Rulers, guides & smart snapping | ✅ Implemented | Toggles in the View menu; drag guides out of the rulers (drag back or double-click to remove); dragging a selection snaps its edges and center to guides, the page and other objects (`Alt` suspends); guides are saved in project files but never exported or cut |
+| Drawing tools (select, edit points, line, rectangle, rounded rectangle, ellipse, polygon/star, polyline, pen, freehand) | ✅ Implemented | Freehand input is fitted to smooth Béziers; the Pen clicks corners and drags Bézier curves; shape options (corner radius, sides, star ratio) live in Tool Options; Edit Points supports live node/handle dragging, insertion, deletion, Break Path, Corner/Smooth, Make Flat/Curve, and Simplify |
 | Selection, Transform & Replicate | ✅ Implemented | Handles + numeric X/Y/W/H, aspect lock, rotate, flip, align, distribute; Replicate panel (directional duplicates, mirror copies, rows/columns, grid array, Fill Page) |
 | Group / ungroup, compound paths, group by color | ✅ Implemented | |
-| Boolean weld / subtract / intersect | ✅ Implemented | |
+| Boolean weld / subtract / subtract all / intersect / crop / divide | ✅ Implemented | Object → Modify; each is one undo step |
 | Offset (round / miter / bevel, internal & external) | ✅ Implemented | |
+| Simplify Path | ✅ Implemented | Object → Simplify Path… previews the before/after point count live as the tolerance changes |
 | Layers (visibility, lock, reorder, per-layer objects) | ✅ Implemented | |
 | Undo / redo | ✅ Implemented | Snapshot-based history |
 | Text tool | ✅ Implemented | Any installed font, bold/italic (synthetic slant when no italic face), size, letter and line spacing, re-editable, convert to paths. Simple left-aligned layout: no ligatures or right-to-left shaping |
+| Text on a path | ✅ Implemented | *Fit Text to Path* lays letters along a selected path; Start / Vertical offset, Flip and Release in the Properties drawer; letters that run past the end are reported |
 | Raster images & Auto-Trace | ✅ Implemented | PNG/JPEG placement and rendering, images embedded in `.studio3` and `.craft` files, page background image, and Auto-Trace (`Trace` & `Trace Outer Edge` with threshold, smoothing, and live preview) |
 | Knife & Eraser tools | ✅ Implemented | Straight (`Shift`-snap) / freehand (`Ctrl`-drag) Knife slicing; Round / Square brush Eraser subtraction preserving `EvenOdd` holes |
+| Style Eyedropper (`I`) | ✅ Implemented | Copies fill, line color/width and dashes onto the selection (recursively into groups), or onto the next drawn shapes when nothing is selected |
 | Auto-Trace, Magic Wand (`W`) & Extract to Layer | ✅ Implemented | Gaussian pre-smoothed (`Scale`) sub-pixel Marching Squares + Bézier fitting, perceptual (OKLab) Magic Wand (`Tolerance` re-evaluates live, `Eyedropper`, `Point Sample`/`3x3 Average`, `Shift` add, `Alt` subtract, `Contiguous`, `Invert`), non-destructive `Extract to Layer` / `Extract Outer Base Layer` (`consumed_mask` punch-out + `Reset Extracted Mask`), `Fill interior holes` with a `Max hole (px)` limit, and `Trace & Detach` |
 | Image Effects panel | ✅ Implemented | Drag-select `Crop Image` (draw a rectangle, adjust 4 corners/4 edges, shaded exterior, `Apply Crop`/`Enter`, `Cancel`/`Esc`, `Reset Crop`) and non-destructive `Saturation`/`Contrast`/`Brightness` sliders (−100…100) with `Reset Adjustments`; the canvas and the live Magic Wand selection refresh while you drag, and extracted pixels and vector layers are never disturbed |
 | Paper-piecing workflow | ✅ Implemented | `Extract to Layer` fills each piece with its sampled color plus a thin darker cut outline, so stacked layers read like colored cardstock; target `New Layer`, `Append to Active Layer` (or `Shift`+Extract), or `Append to Matching-Color Layer`; the source image is pinned to the back; `Knockout White Background` (optional auto) hides the outer white; Magic Wand and Auto-Trace share one panel |
@@ -42,7 +46,9 @@ protocol — no Windows, no Wine, no virtual machine.
 | Cross-tab copy & paste, per-layer SVG | ✅ Implemented | Paste into another tab recreates the source layer by name with geometry, colors and cut action intact; SVG export writes one `<g id="layer">` per layer with explicit fill/stroke |
 | Send Cut Mode | ✅ Implemented | Simple / By Line Color / By Fill Color / By Layer selector above the Send wizard; per-group Cut on/off, Auto-Weld (fill colors), Force / Speed / Passes / Blade Depth and Pause after |
 | Multi-tab documents | ✅ Implemented | One tab per design with its own undo history, layers, mat and pan/zoom; `•` marks unsaved changes, `×` / `Ctrl+W` closes, `+` / `Ctrl+T` adds a 12 × 12 in mat; closing a dirty tab or the window asks *Save changes to '<name>' before closing?* |
-| Warp / nest tools | ❌ Not yet implemented | |
+| Nesting | ✅ Implemented | *Nest Selected on Mat…* packs the selection inside the cut border (3 mm padding, optional 90° rotation, clear of registration marks) and parks what does not fit beside the mat |
+| Warp tools | ❌ Not yet implemented | |
+| UI Scale | ✅ Implemented | View → UI Scale presets 80–200 %, `Ctrl+Alt+=` / `-` / `0`; saved across launches; the tab strip and tool rail scroll instead of overflowing |
 | `.studio3` / `.studio` read | ✅ Implemented | Validated against 178 real-world and 39 stock files, including solid/gradient/pattern fills, strokes, placed images, and embedded preview fidelity |
 | `.studio3` / `.studio` write | ❌ Not yet implemented | Use the native `.ssrs` project format, `.craft`, or SVG/DXF export |
 | `.craft` (Studio_to_SVG project) read & write | ✅ Implemented | Shapes, text, groups, images, paper and registration marks |
@@ -190,6 +196,19 @@ path on the canvas), or a `.gpgl` file for later use.
 - **Tabs:** every opened file gets its own tab (a blank unmodified *Untitled* tab
   is reused). `Ctrl+T` or `+` opens a new 12 × 12 in mat, `Ctrl+W` or `×`
   closes a tab. Imported files keep their name for *Save* and *Export*.
+- **Rulers & guides:** *View → Show rulers / Show guides*; drag a guide out of a
+  ruler, and drag it back (or double-click it) to remove it. *Smart snapping*
+  aligns a dragged selection to guides, the page and other objects; hold `Alt`
+  to suspend it.
+- **Text on a path:** select a text object and a path, then *Object → Fit Text
+  to Path*; adjust Start / Vertical offset or Flip in the Properties drawer, or
+  release the text again there.
+- **Nesting:** *Object → Nest Selected on Mat…* packs the selection onto the mat
+  with 3 mm padding (90° rotation optional); pieces that do not fit wait beside
+  the mat.
+- **UI Scale:** *View → UI Scale* (80–200 %, `Ctrl+Alt+=` / `-` / `0`) resizes
+  the whole interface and is remembered across launches; `Ctrl+=` / `-` / `0`
+  still zoom the canvas.
 - **Paper piecing:** place a picture, optionally *Knockout White Background*,
   click a color with the Magic Wand (`W`), then *Extract to Layer* (`Shift`
   appends to the active layer). Each extraction becomes a filled, outlined

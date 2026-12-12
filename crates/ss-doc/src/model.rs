@@ -255,6 +255,33 @@ pub struct TextData {
     /// Line advance as a multiple of the font's natural line height.
     #[serde(default = "one")]
     pub line_spacing: f64,
+    /// Set along a curve instead of in straight lines (Fit Text to Path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<TextPath>,
+}
+
+/// Text fitted to a path: glyphs sit on `guide` one after another, each centered on its share of
+/// the curve and turned to follow it. Lines are joined with spaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextPath {
+    /// The baseline curve, in the text object's own coordinates.
+    pub guide: SharedPath,
+    /// Distance along the curve before the first glyph, mm.
+    #[serde(default)]
+    pub start_offset_mm: f64,
+    /// Lift of the baseline off the curve, mm; positive moves the text away from the curve on the
+    /// side the letters stand on.
+    #[serde(default)]
+    pub vertical_offset_mm: f64,
+    /// Run the text the other way along the curve, which puts it on the other side.
+    #[serde(default)]
+    pub flip: bool,
+}
+
+impl TextPath {
+    pub fn new(guide: BezPath) -> Self {
+        Self { guide: SharedPath::new(guide), start_offset_mm: 0.0, vertical_offset_mm: 0.0, flip: false }
+    }
 }
 
 fn one() -> f64 {
@@ -271,6 +298,7 @@ impl Default for TextData {
             italic: false,
             letter_spacing_mm: 0.0,
             line_spacing: 1.0,
+            path: None,
         }
     }
 }
@@ -822,11 +850,22 @@ pub struct Document {
     /// Background paper artwork shown under the design. Display and print only, never cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<ImageData>,
+    /// Ruler guides; shown on the canvas and used for snapping, never cut or exported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guides: Vec<Guide>,
+}
+
+/// A ruler guide: a line across the canvas at a fixed page position.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Guide {
+    /// A vertical guide marks an x position; a horizontal one a y position.
+    pub vertical: bool,
+    pub position_mm: f64,
 }
 
 impl Default for Document {
     fn default() -> Self {
-        Self { page: Page::default(), layers: vec![Layer::new("Layer 1")], objects: Vec::new(), background: None }
+        Self { page: Page::default(), layers: vec![Layer::new("Layer 1")], objects: Vec::new(), background: None, guides: Vec::new() }
     }
 }
 

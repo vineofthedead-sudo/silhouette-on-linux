@@ -88,8 +88,20 @@ pub fn cursor_icon(s: CursorState) -> CursorIcon {
         _ => {}
     }
     match s.tool {
-        Tool::Line | Tool::Rectangle | Tool::Ellipse | Tool::Polyline | Tool::Freehand | Tool::Knife | Tool::Eraser | Tool::MagicWand => CursorIcon::Crosshair,
+        Tool::Line
+        | Tool::Rectangle
+        | Tool::RoundedRect
+        | Tool::Ellipse
+        | Tool::Polygon
+        | Tool::Polyline
+        | Tool::Pen
+        | Tool::Freehand
+        | Tool::Knife
+        | Tool::Eraser
+        | Tool::MagicWand => CursorIcon::Crosshair,
         Tool::Text => CursorIcon::Text,
+        // The closest system cursor to "pick up and copy" a style.
+        Tool::StyleEyedropper => CursorIcon::Copy,
         Tool::Select | Tool::EditPoints => match s.target {
             Target::Movable | Target::Rotate | Target::Node if s.dragging => CursorIcon::Grabbing,
             Target::Movable | Target::Rotate | Target::Node => CursorIcon::Grab,
@@ -102,19 +114,7 @@ pub fn cursor_icon(s: CursorState) -> CursorIcon {
 mod tests {
     use super::*;
 
-    const ALL_TOOLS: [Tool; 11] = [
-        Tool::Select,
-        Tool::EditPoints,
-        Tool::Rectangle,
-        Tool::Ellipse,
-        Tool::Line,
-        Tool::Polyline,
-        Tool::Freehand,
-        Tool::Text,
-        Tool::Knife,
-        Tool::Eraser,
-        Tool::MagicWand,
-    ];
+    const ALL_TOOLS: [Tool; 15] = Tool::ALL;
 
     fn state(tool: Tool, target: Target) -> CursorState {
         CursorState { tool, view_only: false, space_held: false, panning: false, dragging: false, target }
@@ -122,7 +122,20 @@ mod tests {
 
     #[test]
     fn drawing_and_cutting_tools_use_the_crosshair_and_text_uses_the_text_cursor() {
-        for tool in [Tool::Line, Tool::Rectangle, Tool::Ellipse, Tool::Polyline, Tool::Freehand, Tool::Knife, Tool::Eraser, Tool::MagicWand] {
+        let drawing = [
+            Tool::Line,
+            Tool::Rectangle,
+            Tool::RoundedRect,
+            Tool::Ellipse,
+            Tool::Polygon,
+            Tool::Polyline,
+            Tool::Pen,
+            Tool::Freehand,
+            Tool::Knife,
+            Tool::Eraser,
+            Tool::MagicWand,
+        ];
+        for tool in drawing {
             for target in [Target::Nothing, Target::Movable, Target::Node] {
                 assert_eq!(cursor_icon(state(tool, target)), CursorIcon::Crosshair, "{tool:?} over {target:?}");
             }
@@ -132,6 +145,9 @@ mod tests {
         }
         assert_eq!(cursor_icon(state(Tool::Text, Target::Nothing)), CursorIcon::Text);
         assert_eq!(cursor_icon(state(Tool::Text, Target::Movable)), CursorIcon::Text);
+        for target in [Target::Nothing, Target::Movable] {
+            assert_eq!(cursor_icon(state(Tool::StyleEyedropper, target)), CursorIcon::Copy);
+        }
     }
 
     #[test]

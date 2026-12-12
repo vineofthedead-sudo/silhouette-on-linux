@@ -65,12 +65,11 @@ where it goes next. For what has been verified and how, see
 - Text layout is simple: left-aligned lines, `kern`-table kerning, no
   ligatures, complex scripts, or right-to-left text. Only installed system
   fonts are available.
-- Images cannot be traced into cut lines. Placed images default to 96 dpi.
+- Placed images default to 96 dpi.
 - No built-in printing: export SVG (marks included) and print it elsewhere.
 - `.studio3` writing is unsupported (the format is only partially documented;
   use `.ssrs`, `.craft`, or SVG/DXF export instead).
-- No PixScan, rhinestones, nesting, knife/eraser/warp tools, Bluetooth, or
-  cloud library.
+- No PixScan, rhinestones, warp tools, Bluetooth, or cloud library.
 - File dialogs go through the XDG desktop portal; on minimal window managers
   a portal backend must be installed.
 
@@ -82,7 +81,7 @@ where it goes next. For what has been verified and how, see
    volunteer with a cutter)*
 2. **Printing** — print the design with registration marks directly from the
    app.
-3. **Image trace** — turn raster images into cut outlines.
-4. **Text improvements** — alignment, text on a path, complex shaping.
-5. **Distribution** — AUR package, release tarballs, screenshots in the
+3. **Text improvements** — alignment and complex shaping (text on a path shipped
+   in the V5 editing round).
+4. **Distribution** — AUR package, release tarballs, screenshots in the
    README, issue templates.

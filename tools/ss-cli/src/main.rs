@@ -493,7 +493,7 @@ fn fonts() -> Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 fn text_cmd(text: &str, font: &str, size_mm: f64, bold: bool, italic: bool, letter_spacing_mm: f64, line_spacing: f64, outline: bool, output: &Path) -> Result<()> {
-    let data = TextData { text: text.replace("\\n", "\n"), font_family: font.into(), size_mm, bold, italic, letter_spacing_mm, line_spacing };
+    let data = TextData { text: text.replace("\\n", "\n"), font_family: font.into(), size_mm, bold, italic, letter_spacing_mm, line_spacing, path: None };
     let lib = ss_text::FontLibrary::system();
     let laid = lib.layout(&data)?;
     if laid.missing_glyphs > 0 {

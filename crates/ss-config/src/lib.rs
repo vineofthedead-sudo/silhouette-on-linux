@@ -144,6 +144,34 @@ pub struct Settings {
     /// Last selected cutter (USB `vid:pid` or `virtual`).
     pub last_device: Option<String>,
     pub recent_files: Vec<PathBuf>,
+    /// Size of the whole interface (menus, panels, text) as a factor of the system size. Always
+    /// read through [`Settings::ui_scale`], which clamps it to [`UI_SCALE_MIN`]..=[`UI_SCALE_MAX`].
+    pub ui_scale: f32,
+    pub show_rulers: bool,
+    pub show_guides: bool,
+    /// Snap moved objects to guides, the page and other objects.
+    pub smart_snapping: bool,
+}
+
+pub const UI_SCALE_MIN: f32 = 0.75;
+pub const UI_SCALE_MAX: f32 = 2.0;
+/// Interface sizes offered in View → UI Scale and stepped through by the shortcuts.
+pub const UI_SCALE_PRESETS: [f32; 8] = [0.8, 0.9, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0];
+
+/// Forces a UI scale into the supported range; anything that is not a number becomes `1.0`.
+pub fn clamp_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() { scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX) } else { 1.0 }
+}
+
+/// The next preset above (`up`) or below the current scale, staying at the ends of the list.
+pub fn step_ui_scale(current: f32, up: bool) -> f32 {
+    let c = clamp_ui_scale(current);
+    let next = if up {
+        UI_SCALE_PRESETS.iter().copied().find(|p| *p > c + 1e-3)
+    } else {
+        UI_SCALE_PRESETS.iter().rev().copied().find(|p| *p < c - 1e-3)
+    };
+    next.unwrap_or(if up { UI_SCALE_PRESETS[UI_SCALE_PRESETS.len() - 1] } else { UI_SCALE_PRESETS[0] })
 }
 
 impl Default for Settings {
@@ -158,11 +186,24 @@ impl Default for Settings {
             curve_tolerance_mm: 0.02,
             last_device: None,
             recent_files: Vec::new(),
+            ui_scale: 1.0,
+            show_rulers: true,
+            show_guides: true,
+            smart_snapping: true,
         }
     }
 }
 
 impl Settings {
+    /// The stored UI scale, clamped to the supported range.
+    pub fn ui_scale(&self) -> f32 {
+        clamp_ui_scale(self.ui_scale)
+    }
+
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        self.ui_scale = clamp_ui_scale(scale);
+    }
+
     /// Loads settings; a missing file yields defaults.
     pub fn load(paths: &AppPaths) -> Result<Self, ConfigError> {
         let path = paths.settings_file();
@@ -221,6 +262,37 @@ mod tests {
         assert_eq!(s.recent_files[0], PathBuf::from("/tmp/f5.studio3"));
         s.save(&paths).unwrap();
         assert_eq!(Settings::load(&paths).unwrap(), s);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ui_scale_is_clamped_stepped_and_persisted() {
+        assert_eq!(clamp_ui_scale(0.1), UI_SCALE_MIN);
+        assert_eq!(clamp_ui_scale(9.0), UI_SCALE_MAX);
+        assert_eq!(clamp_ui_scale(f32::NAN), 1.0);
+        assert_eq!(clamp_ui_scale(1.25), 1.25);
+        assert_eq!(step_ui_scale(1.0, true), 1.15);
+        assert_eq!(step_ui_scale(1.0, false), 0.9);
+        assert_eq!(step_ui_scale(2.0, true), 2.0, "the largest preset stays put");
+        assert_eq!(step_ui_scale(0.8, false), 0.8, "the smallest preset stays put");
+        assert_eq!(step_ui_scale(1.2, true), 1.25, "an in-between value steps to the next preset");
+        assert_eq!(step_ui_scale(0.75, true), 0.8);
+
+        let root = temp_root("ui-scale");
+        let paths = AppPaths::with_root(&root);
+        let mut s = Settings::default();
+        assert_eq!(s.ui_scale(), 1.0);
+        s.set_ui_scale(1.5);
+        s.save(&paths).unwrap();
+        assert_eq!(Settings::load(&paths).unwrap().ui_scale(), 1.5);
+        // A hand-edited file with an out-of-range value is clamped when read.
+        fs::write(paths.settings_file(), "ui_scale = 7.0\n").unwrap();
+        let loaded = Settings::load(&paths).unwrap();
+        assert_eq!(loaded.ui_scale(), UI_SCALE_MAX);
+        // Files written before these settings existed get the defaults.
+        fs::write(paths.settings_file(), "units = \"inch\"\n").unwrap();
+        let old = Settings::load(&paths).unwrap();
+        assert_eq!((old.ui_scale(), old.show_rulers, old.show_guides, old.smart_snapping), (1.0, true, true, true));
         fs::remove_dir_all(root).unwrap();
     }
 

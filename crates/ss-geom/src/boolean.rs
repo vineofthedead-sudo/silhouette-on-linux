@@ -101,6 +101,42 @@ pub fn divide(a: &BezPath, b: &BezPath, fill: FillRule, tolerance: f64) -> [Vec<
     ]
 }
 
+/// Splits overlapping shapes into pieces that do not overlap ("Divide"). `shapes` are back to
+/// front; each piece is one polygon (outline plus holes) reported with the index of the
+/// frontmost shape that covers it. Areas covered by no shape are not pieces.
+pub fn divide_all(shapes: &[BezPath], tolerance: f64) -> Vec<(usize, Polygon)> {
+    let ff = FillRule::EvenOdd;
+    let mut pieces: Vec<(usize, Vec<Contour>)> = Vec::new();
+    let mut covered: Vec<Contour> = Vec::new();
+    for (i, s) in shapes.iter().enumerate() {
+        let c = to_contours([s], tolerance);
+        if c.is_empty() {
+            continue;
+        }
+        let mut next = Vec::with_capacity(pieces.len() * 2 + 1);
+        for (owner, p) in pieces {
+            let inside = boolean_contours(&p, &c, BoolOp::Intersect, ff);
+            let outside = boolean_contours(&p, &c, BoolOp::Difference, ff);
+            for (who, polys) in [(i, inside), (owner, outside)] {
+                if polygons_area(&polys) > 1e-9 {
+                    next.push((who, polys.into_iter().flatten().collect()));
+                }
+            }
+        }
+        let fresh = boolean_contours(&c, &covered, BoolOp::Difference, ff);
+        if polygons_area(&fresh) > 1e-9 {
+            next.push((i, fresh.into_iter().flatten().collect()));
+        }
+        covered = boolean_contours(&covered, &c, BoolOp::Union, ff).into_iter().flatten().collect();
+        pieces = next;
+    }
+    pieces
+        .into_iter()
+        .flat_map(|(owner, contours)| simplify(&contours, ff).into_iter().map(move |p| (owner, p)))
+        .filter(|(_, p)| polygons_area(std::slice::from_ref(p)) > 1e-9)
+        .collect()
+}
+
 /// Converts polygons back to a single compound path. With `refit`, straight runs stay lines and
 /// curved runs become cubic Beziers (the `CreateFromLinear_adaptive` step).
 pub fn polygons_to_path(polys: &[Polygon], refit: Option<FitOptions>) -> BezPath {
@@ -191,6 +227,43 @@ mod tests {
         assert!((polygons_area(&inter) - std::f64::consts::PI * 4.0).abs() < 0.01);
         assert!((polygons_area(&a_only) - expect).abs() < 0.01);
         assert!(polygons_area(&b_only) < 1e-6);
+    }
+
+    #[test]
+    fn divide_all_makes_non_overlapping_pieces_owned_by_the_front_shape() {
+        let a = rect(0.0, 0.0, 10.0, 10.0);
+        let b = rect(5.0, 5.0, 15.0, 15.0);
+        let c = rect(100.0, 0.0, 110.0, 10.0);
+        let pieces = divide_all(&[a, b, c], 0.001);
+        let mut areas: Vec<(usize, f64)> = pieces.iter().map(|(o, p)| (*o, polygons_area(std::slice::from_ref(p)))).collect();
+        areas.sort_by(|x, y| (x.0, x.1).partial_cmp(&(y.0, y.1)).unwrap());
+        let expect = [(0, 75.0), (1, 25.0), (1, 75.0), (2, 100.0)];
+        assert_eq!(areas.len(), expect.len(), "{areas:?}");
+        for ((o, a), (eo, ea)) in areas.iter().zip(expect) {
+            assert_eq!(*o, eo);
+            assert!((a - ea).abs() < 1e-6, "{areas:?}");
+        }
+        // The pieces tile the union: their areas add up and no two overlap.
+        let total: f64 = areas.iter().map(|(_, a)| a).sum();
+        assert!((total - 275.0).abs() < 1e-6);
+        for (i, (_, p)) in pieces.iter().enumerate() {
+            for (_, q) in &pieces[i + 1..] {
+                let ov = boolean_contours(p, q, BoolOp::Intersect, FillRule::EvenOdd);
+                assert!(polygons_area(&ov) < 1e-6);
+            }
+        }
+        // A ring and a bar crossing it: the bar splits the ring into two halves plus the pieces
+        // of the bar inside the ring's band and hole.
+        let mut ring = rect(0.0, 0.0, 10.0, 10.0);
+        for el in rect(3.0, 3.0, 7.0, 7.0).elements() {
+            ring.push(*el);
+        }
+        let bar = rect(4.0, -2.0, 6.0, 12.0);
+        let pieces = divide_all(&[ring, bar], 0.001);
+        let ring_pieces = pieces.iter().filter(|(o, _)| *o == 0).count();
+        assert_eq!(ring_pieces, 2, "the bar cuts the ring in two");
+        let total: f64 = pieces.iter().map(|(_, p)| polygons_area(std::slice::from_ref(p))).sum();
+        assert!((total - (84.0 + 2.0 * 2.0 * 2.0 + 8.0)).abs() < 1e-6, "{total}");
     }
 
     #[test]

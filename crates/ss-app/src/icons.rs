@@ -119,7 +119,33 @@ pub fn paint_tool(painter: &Painter, center: Pos2, scale: f32, tool: Tool, color
             p.node((0.8, -0.8));
         }
         Tool::Rectangle => p.rect((-0.82, -0.6), (0.82, 0.6)),
+        Tool::RoundedRect => {
+            let r = Rect::from_two_pos(p.pt((-0.82, -0.6)), p.pt((0.82, 0.6)));
+            p.painter.rect_stroke(r, 0.38 * scale, p.stroke(), StrokeKind::Middle);
+        }
         Tool::Ellipse => p.ellipse((0.0, 0.0), 0.85, 0.62),
+        Tool::Polygon => {
+            let star: Vec<Pt> = (0..10)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 5.0;
+                    let r = if i % 2 == 0 { 0.92 } else { 0.42 };
+                    (r * a.cos(), 0.08 + r * a.sin())
+                })
+                .collect();
+            p.poly(&star, true);
+        }
+        Tool::Pen => {
+            p.poly(&[(0.0, 0.9), (-0.5, 0.05), (-0.25, -0.5), (0.25, -0.5), (0.5, 0.05)], true);
+            p.line((0.0, 0.9), (0.0, 0.15));
+            p.dot((0.0, 0.1), 0.1);
+            p.rect((-0.3, -0.88), (0.3, -0.62));
+        }
+        Tool::StyleEyedropper => {
+            p.thick_line((0.42, -0.42), (-0.45, 0.45), 3.0);
+            p.line((-0.45, 0.45), (-0.82, 0.82));
+            p.dot((0.6, -0.6), 0.24);
+            p.line((0.15, -0.72), (0.72, -0.15));
+        }
         Tool::Polyline => {
             let pts = [(-0.85, 0.6), (-0.4, -0.6), (0.1, 0.3), (0.85, -0.5)];
             p.poly(&pts, false);

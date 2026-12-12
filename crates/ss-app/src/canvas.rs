@@ -6,8 +6,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::{Color32, Key, PointerButton, Pos2, Sense, Shape, Stroke, StrokeKind, pos2, vec2};
-use ss_config::Settings;
-use ss_doc::{CutAction, Document, Editor, ImageData, LayerId, Object, ObjectId, ObjectKind, RegMarks, ToolGesture, ToolState};
+use ss_config::{Settings, Units};
+use ss_doc::{CutAction, Document, Editor, Guide, ImageData, LayerId, Object, ObjectId, ObjectKind, RegMarks, Style, ToolGesture, ToolState};
 use ss_geom::fit::{FitOptions, fit_contour};
 use ss_geom::flatten::{Polyline, flatten};
 use ss_geom::nodes::{HandleSide, NodeId, NodePath, Pick};
@@ -15,7 +15,7 @@ use ss_geom::tools::{self as geom_tools, BrushShape};
 use ss_geom::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 
 use crate::app::Action;
-use crate::cursors::{CursorState, Target, cursor_icon, drag_axis, handle_axis};
+use crate::cursors::{CursorState, ResizeAxis, Target, cursor_icon, drag_axis, handle_axis};
 pub use ss_doc::Tool;
 use ss_doc::CuttingMat;
 
@@ -42,13 +42,148 @@ pub fn tool_key(tool: Tool) -> Key {
         Tool::Rectangle => Key::R,
         Tool::Ellipse => Key::E,
         Tool::Line => Key::L,
-        Tool::Polyline => Key::P,
+        Tool::RoundedRect => Key::U,
+        Tool::Polygon => Key::G,
+        Tool::Polyline => Key::O,
+        Tool::Pen => Key::P,
         Tool::Freehand => Key::F,
         Tool::Text => Key::T,
         Tool::Knife => Key::K,
         Tool::Eraser => Key::X,
         Tool::MagicWand => Key::W,
+        Tool::StyleEyedropper => Key::I,
     }
+}
+
+/// Width of the rulers along the top and left edges of the canvas, in points.
+pub const RULER_PX: f32 = 18.0;
+/// How close (points) the pointer must be to grab a guide.
+const GUIDE_PICK_PX: f32 = 4.0;
+/// How close (points) a moved edge or center must come to a target before smart snapping pulls it in.
+const SMART_SNAP_PX: f64 = 6.0;
+const GUIDE_COLOR: Color32 = Color32::from_rgb(0x00, 0xb4, 0xd8);
+const SNAP_COLOR: Color32 = Color32::from_rgb(0xe0, 0x20, 0xc0);
+
+/// One mark on a ruler. `level` 0 is a labeled major tick, 1 a half step, 2 a minor tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RulerTick {
+    pub mm: f64,
+    pub level: u8,
+    pub label: Option<String>,
+}
+
+fn trim_number(v: f64) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
+/// Ticks for a ruler spanning `from_mm..=to_mm` at `px_per_mm`, and the unit its labels are in.
+/// Labeled ticks stay at least about 50 points apart: millimeter rulers count in mm when zoomed in
+/// and switch to cm once a label step reaches 10 mm; inch rulers subdivide down to 1/16 in.
+pub fn ruler_ticks(units: Units, px_per_mm: f64, from_mm: f64, to_mm: f64) -> (Vec<RulerTick>, &'static str) {
+    let px = px_per_mm.max(1e-6);
+    let (majors, unit_mm, subdivisions): (&[f64], f64, &[usize]) = match units {
+        Units::Inch => (&[0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 6.0, 12.0, 24.0, 48.0, 96.0], 25.4, &[16, 8, 4, 2, 1]),
+        Units::Mm => (&[1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0], 1.0, &[10, 5, 2, 1]),
+    };
+    let major = majors.iter().map(|m| m * unit_mm).find(|m| m * px >= 50.0).unwrap_or(majors[majors.len() - 1] * unit_mm);
+    let sub = subdivisions.iter().copied().find(|&n| major / n as f64 * px >= 6.0).unwrap_or(1);
+    let (label_mm, unit) = match units {
+        Units::Inch => (25.4, "in"),
+        Units::Mm if major >= 10.0 => (10.0, "cm"),
+        Units::Mm => (1.0, "mm"),
+    };
+    let step = major / sub as f64;
+    let (lo, hi) = (from_mm.min(to_mm), from_mm.max(to_mm));
+    let (k0, k1) = ((lo / step).floor() as i64, (hi / step).ceil() as i64);
+    let mut ticks = Vec::new();
+    if k1 - k0 > 20_000 {
+        return (ticks, unit);
+    }
+    for k in k0..=k1 {
+        let mm = k as f64 * step;
+        let sub_i = sub as i64;
+        let level = if k.rem_euclid(sub_i) == 0 {
+            0
+        } else if sub % 2 == 0 && k.rem_euclid(sub_i / 2) == 0 {
+            1
+        } else {
+            2
+        };
+        let label = (level == 0).then(|| trim_number(mm / label_mm));
+        ticks.push(RulerTick { mm, level, label });
+    }
+    (ticks, unit)
+}
+
+/// Smart snapping for a move: the smallest shift (at most `tol` per axis) that puts the left edge,
+/// center or right edge of `moving` on one of `xs`, and its top, middle or bottom on one of `ys`.
+/// Returns the shift and the x and y lines snapped to.
+pub fn smart_snap(moving: Rect, xs: &[f64], ys: &[f64], tol: f64) -> (Vec2, Option<f64>, Option<f64>) {
+    let best = |edges: [f64; 3], targets: &[f64]| -> Option<(f64, f64)> {
+        let mut found: Option<(f64, f64)> = None;
+        for e in edges {
+            for &t in targets {
+                let d = t - e;
+                if d.abs() <= tol && found.is_none_or(|(bd, _)| d.abs() < bd.abs()) {
+                    found = Some((d, t));
+                }
+            }
+        }
+        found
+    };
+    let c = moving.center();
+    let x = best([moving.x0, c.x, moving.x1], xs);
+    let y = best([moving.y0, c.y, moving.y1], ys);
+    (Vec2::new(x.map_or(0.0, |v| v.0), y.map_or(0.0, |v| v.0)), x.map(|v| v.1), y.map(|v| v.1))
+}
+
+/// A Pen tool point: an anchor with optional Bézier handles (page mm).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PenNode {
+    pub pos: Point,
+    pub hin: Option<Point>,
+    pub hout: Option<Point>,
+}
+
+/// The path through Pen `nodes`: straight where neither end has a handle, cubic otherwise.
+pub fn pen_path(nodes: &[PenNode], closed: bool) -> BezPath {
+    let mut p = BezPath::new();
+    let Some(first) = nodes.first() else { return p };
+    p.move_to(first.pos);
+    let seg = |p: &mut BezPath, a: &PenNode, b: &PenNode| {
+        if a.hout.is_none() && b.hin.is_none() {
+            p.line_to(b.pos);
+        } else {
+            p.curve_to(a.hout.unwrap_or(a.pos), b.hin.unwrap_or(b.pos), b.pos);
+        }
+    };
+    for w in nodes.windows(2) {
+        seg(&mut p, &w[0], &w[1]);
+    }
+    if closed && nodes.len() >= 2 {
+        seg(&mut p, &nodes[nodes.len() - 1], first);
+        p.close_path();
+    }
+    p
+}
+
+/// The style the Style Eyedropper copies from `o`: its own, or for a group its first shape's.
+fn style_source(o: &Object) -> Option<Style> {
+    match &o.kind {
+        ObjectKind::Path { .. } | ObjectKind::Text { .. } => Some(o.style.clone()),
+        ObjectKind::Group { children } => children.iter().find_map(style_source),
+        ObjectKind::Image(_) => None,
+    }
+}
+
+/// A guide being dragged out of a ruler (`index` is `None`) or moved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GuideDrag {
+    index: Option<usize>,
+    vertical: bool,
+    pos_mm: f64,
 }
 
 /// Screen position = canvas center + `offset` + document mm × `zoom`.
@@ -115,7 +250,7 @@ enum Handle {
 enum Drag {
     None,
     Marquee { start: Point },
-    Move { start: Point },
+    Move { start: Point, bounds: Option<Rect> },
     Scale { anchor: Point, start: Point, sx_on: bool, sy_on: bool },
     Rotate { center: Point, start_angle: f64 },
     Create { start: Point },
@@ -174,6 +309,26 @@ pub struct Canvas {
     crop_drag: Option<CropDrag>,
     /// Pan and zoom only: set in Send mode, where the design is shown but not edited.
     pub view_only: bool,
+    /// Rounded Rectangle corner radius, mm.
+    pub corner_radius_mm: f64,
+    /// Polygon / Star: number of corners or tips, star shape, and the inner radius as a fraction.
+    pub polygon_sides: usize,
+    pub polygon_star: bool,
+    pub star_inner_ratio: f64,
+    /// Style picked up by the Style Eyedropper with nothing selected; used for new shapes.
+    pub new_shape_style: Option<Style>,
+    /// Pen tool points placed so far, and whether the last one's handles are being dragged out.
+    pen: Vec<PenNode>,
+    pen_dragging: bool,
+    /// Shift held while drawing a polygon: keep a corner pointing straight up.
+    shape_shift: bool,
+    guide_drag: Option<GuideDrag>,
+    /// The current press started on a ruler.
+    ruler_press: bool,
+    /// Smart snapping: candidate x and y lines for the move in progress, and the ones in use.
+    snap_xs: Vec<f64>,
+    snap_ys: Vec<f64>,
+    snap_lines: (Option<f64>, Option<f64>),
 }
 
 /// What the pointer is doing while the crop rectangle is edited.
@@ -242,6 +397,19 @@ impl Default for Canvas {
             crop_pending: None,
             crop_drag: None,
             view_only: false,
+            corner_radius_mm: 3.0,
+            polygon_sides: 6,
+            polygon_star: false,
+            star_inner_ratio: 0.5,
+            new_shape_style: None,
+            pen: Vec::new(),
+            pen_dragging: false,
+            shape_shift: false,
+            guide_drag: None,
+            ruler_press: false,
+            snap_xs: Vec::new(),
+            snap_ys: Vec::new(),
+            snap_lines: (None, None),
         }
     }
 }
@@ -491,6 +659,119 @@ impl Canvas {
         self.preview = Affine::IDENTITY;
         self.points.clear();
         self.node_drag = None;
+        self.pen.clear();
+        self.pen_dragging = false;
+        self.guide_drag = None;
+        self.snap_lines = (None, None);
+    }
+
+    /// Adds a newly drawn shape in the style picked by the Style Eyedropper, if any.
+    fn add_shape(&self, editor: &mut Editor, name: &str, layer: LayerId, path: BezPath) -> ObjectId {
+        let mut o = Object::path(name, layer, path);
+        if let Some(s) = &self.new_shape_style {
+            o.style = s.clone();
+        }
+        editor.add(o)
+    }
+
+    /// Style Eyedropper click at `p`: copies the style of the shape there onto the rest of the
+    /// selection as one undo step, or, with nothing else selected, makes it the style of new
+    /// shapes. Clicking empty space with nothing selected goes back to the default style.
+    pub fn eyedropper_click(&mut self, editor: &mut Editor, p: Point) -> String {
+        self.refresh_cache(editor);
+        let tol = PICK_PX / f64::from(self.view.zoom);
+        let Some(src) = self.pick(editor, p, tol) else {
+            if editor.selection.is_empty() && self.new_shape_style.take().is_some() {
+                return "New shapes use the default style again".into();
+            }
+            return "Click a shape to copy its style".into();
+        };
+        let Some(style) = editor.doc.find(src).and_then(style_source) else { return "Images have no style to copy".into() };
+        if editor.selection.iter().any(|id| *id != src) {
+            match editor.match_style(&style, Some(src)) {
+                Ok(n) => format!("Copied the style onto {n} object(s)"),
+                Err(e) => e.to_string(),
+            }
+        } else {
+            self.new_shape_style = Some(style);
+            "New shapes will use this style; click empty space to go back to the default".into()
+        }
+    }
+
+    /// Commits a finished guide drag: adds, moves or (when dropped back on a ruler) removes it.
+    fn commit_guide_drag(editor: &mut Editor, g: GuideDrag, remove: bool, status: &mut String) {
+        let guide = Guide { vertical: g.vertical, position_mm: g.pos_mm };
+        let r = match (g.index, remove) {
+            (None, true) => return,
+            (None, false) => editor.add_guide(guide),
+            (Some(i), true) => editor.set_guide(i, None),
+            (Some(i), false) => editor.set_guide(i, Some(guide)),
+        };
+        if let Err(e) = r {
+            *status = e.to_string();
+        }
+    }
+
+    /// The guide within reach of screen point `s`.
+    fn guide_at(&self, editor: &Editor, origin: Pos2, s: Pos2) -> Option<usize> {
+        let p0 = self.view.to_screen(origin, Point::ZERO);
+        editor
+            .doc
+            .guides
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let at = if g.vertical { p0.x + g.position_mm as f32 * self.view.zoom - s.x } else { p0.y + g.position_mm as f32 * self.view.zoom - s.y };
+                (i, at.abs())
+            })
+            .filter(|(_, d)| *d <= GUIDE_PICK_PX)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    /// The ruler under screen point `s`: `Some(true)` for the left one (which makes vertical
+    /// guides), `Some(false)` for the top one.
+    fn ruler_at(rect: egui::Rect, s: Pos2) -> Option<bool> {
+        let top = s.y < rect.top() + RULER_PX && s.x >= rect.left() + RULER_PX;
+        let left = s.x < rect.left() + RULER_PX && s.y >= rect.top() + RULER_PX;
+        if top {
+            Some(false)
+        } else if left {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Whether screen point `s` lies on either ruler or the corner box between them.
+    fn in_rulers(rect: egui::Rect, s: Pos2) -> bool {
+        rect.contains(s) && (s.x < rect.left() + RULER_PX || s.y < rect.top() + RULER_PX)
+    }
+
+    /// Whether a Select-tool press at `s` would grab a selection handle or an object.
+    fn select_grabs(&self, editor: &Editor, origin: Pos2, s: Pos2) -> bool {
+        self.bounds_of(&editor.selection).and_then(|b| self.handle_at(origin, b, s)).is_some()
+            || self.pick(editor, self.view.to_doc(origin, s), PICK_PX / f64::from(self.view.zoom)).is_some()
+    }
+
+    /// Smart-snapping targets: page edges and centers, guides, and the bounding-box edges and
+    /// centers of every visible object that is not selected.
+    fn snap_targets(&self, editor: &Editor, settings: &Settings) -> (Vec<f64>, Vec<f64>) {
+        let page = &editor.doc.page;
+        let mut xs = vec![0.0, page.width_mm / 2.0, page.width_mm];
+        let mut ys = vec![0.0, page.height_mm / 2.0, page.height_mm];
+        if settings.show_guides {
+            for g in &editor.doc.guides {
+                if g.vertical { xs.push(g.position_mm) } else { ys.push(g.position_mm) }
+            }
+        }
+        for o in editor.doc.visible_objects().filter(|o| !editor.selection.contains(&o.id)) {
+            if let Some(b) = self.cache.get(&o.id).and_then(|c| c.bbox) {
+                xs.extend([b.x0, b.center().x, b.x1]);
+                ys.extend([b.y0, b.center().y, b.y1]);
+            }
+        }
+        (xs, ys)
     }
 
     /// Abandons a point drag in progress and restores the document to how it was before it began.
@@ -896,7 +1177,9 @@ impl Canvas {
                 if self.crop_image.is_some() {
                     self.cancel_crop();
                     *status = "Crop cancelled".into();
-                } else if matches!(self.drag, Drag::None) && self.points.is_empty() {
+                } else if tool == Tool::Pen && !self.pen.is_empty() {
+                    self.finish_pen(editor, layer, false);
+                } else if matches!(self.drag, Drag::None) && self.points.is_empty() && self.guide_drag.is_none() {
                     editor.selection.clear();
                 }
                 self.abort_node_drag(editor);
@@ -912,6 +1195,8 @@ impl Canvas {
                     };
                 } else if tool == Tool::Polyline {
                     self.finish_polyline(editor, layer, false);
+                } else if tool == Tool::Pen {
+                    self.finish_pen(editor, layer, false);
                 }
             }
         }
@@ -942,11 +1227,71 @@ impl Canvas {
                 completed = tool_state.release(p);
             }
 
-            if resp.double_clicked()
-                && let Some(p) = pointer_doc
+            // Presses on a ruler never reach the tools; a drag from one pulls out a guide.
+            let (primary_pressed, pointer_idle, press_at) =
+                ui.input(|i| (i.pointer.primary_pressed(), !i.pointer.any_down() && !i.pointer.any_released(), i.pointer.interact_pos()));
+            if primary_pressed {
+                self.ruler_press = settings.show_rulers && press_at.is_some_and(|s| Self::in_rulers(rect, s));
+            } else if pointer_idle {
+                self.ruler_press = false;
+            }
+            let guides_on = settings.show_guides;
+            if guides_on
+                && self.crop_image.is_none()
+                && self.guide_drag.is_none()
+                && resp.drag_started_by(PointerButton::Primary)
+                && let Some(ps) = press
             {
-                if tool == Tool::EditPoints {
-                    // Handled by the Edit Points tool: delete a point or leave the mode.
+                let pd = self.view.to_doc(origin, ps);
+                if settings.show_rulers
+                    && let Some(vertical) = Self::ruler_at(rect, ps)
+                {
+                    self.guide_drag = Some(GuideDrag { index: None, vertical, pos_mm: if vertical { pd.x } else { pd.y } });
+                } else if tool == Tool::Select
+                    && !self.ruler_press
+                    && !self.select_grabs(editor, origin, ps)
+                    && let Some(i) = self.guide_at(editor, origin, ps)
+                {
+                    let g = editor.doc.guides[i];
+                    self.guide_drag = Some(GuideDrag { index: Some(i), vertical: g.vertical, pos_mm: g.position_mm });
+                }
+            }
+            let mut skip_tools = self.ruler_press;
+            if let Some(mut g) = self.guide_drag {
+                skip_tools = true;
+                if let Some(pd) = pointer_doc {
+                    let pd = self.snap(pd, settings);
+                    g.pos_mm = if g.vertical { pd.x } else { pd.y };
+                }
+                self.guide_drag = Some(g);
+                if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                    self.guide_drag = None;
+                    let at = ui.input(|i| i.pointer.latest_pos());
+                    let remove = at.is_none_or(|s| !rect.contains(s) || (settings.show_rulers && Self::in_rulers(rect, s)));
+                    Self::commit_guide_drag(editor, g, remove, status);
+                    *status = match (g.index, remove) {
+                        (None, true) => "Guide not added".into(),
+                        (_, true) => "Removed guide".into(),
+                        (None, false) => "Added guide (drag it back onto a ruler to remove it)".into(),
+                        (Some(_), false) => std::mem::take(status),
+                    };
+                }
+            }
+
+            if !skip_tools
+                && resp.double_clicked()
+                && let Some(s) = resp.interact_pointer_pos()
+            {
+                let p = self.view.to_doc(origin, s);
+                if tool == Tool::EditPoints || tool == Tool::Pen || tool == Tool::Polyline {
+                    // Handled by the tool: delete a point, leave the mode, or finish the path.
+                } else if tool == Tool::Select
+                    && guides_on
+                    && !self.select_grabs(editor, origin, s)
+                    && let Some(i) = self.guide_at(editor, origin, s)
+                {
+                    Self::commit_guide_drag(editor, GuideDrag { index: Some(i), vertical: false, pos_mm: 0.0 }, true, status);
+                    *status = "Removed guide".into();
                 } else if let Some(id) = self.pick(editor, p, PICK_PX / f64::from(self.view.zoom))
                     && matches!(editor.doc.find(id).map(|o| &o.kind), Some(ObjectKind::Path { .. }))
                 {
@@ -955,7 +1300,9 @@ impl Canvas {
                 }
             }
 
-            if let Some(cid) = self.crop_image {
+            if skip_tools {
+                // A ruler press or guide drag owns the pointer.
+            } else if let Some(cid) = self.crop_image {
                 if let Some((full_rect, cur_uv, transform)) = editor.doc.find(cid).and_then(|o| match &o.kind {
                     ObjectKind::Image(img) => Some((img.placement(), img.crop_uv(), o.transform)),
                     _ => None,
@@ -994,10 +1341,18 @@ impl Canvas {
             match tool {
                 Tool::Select => self.select_tool(&resp, editor, origin, mods, press, press_doc, pointer_doc, settings, status),
                 Tool::EditPoints => self.edit_points_tool(&resp, editor, press_doc, pointer_doc, actions, status),
-                Tool::Rectangle | Tool::Ellipse | Tool::Line => {
+                Tool::Rectangle | Tool::RoundedRect | Tool::Ellipse | Tool::Polygon | Tool::Line => {
                     self.shape_tool(tool, &resp, editor, mods, press_doc, pointer_doc, settings, layer);
                 }
                 Tool::Polyline => self.polyline_tool(&resp, editor, origin, pointer_doc, settings, layer),
+                Tool::Pen => self.pen_tool(&resp, editor, origin, press_doc, pointer_doc, settings, layer),
+                Tool::StyleEyedropper => {
+                    if resp.clicked()
+                        && let Some(p) = pointer_doc
+                    {
+                        *status = self.eyedropper_click(editor, p);
+                    }
+                }
                 Tool::Freehand => self.freehand_tool(&resp, editor, origin, press_doc, pointer_doc, layer),
                 Tool::Text => {
                     if resp.clicked()
@@ -1020,7 +1375,7 @@ impl Canvas {
         }
 
         if resp.hovered() || resp.dragged() {
-            let state = CursorState {
+            let mut state = CursorState {
                 tool,
                 view_only: self.view_only,
                 space_held: space && !typing,
@@ -1028,7 +1383,20 @@ impl Canvas {
                 dragging: resp.dragged_by(PointerButton::Primary),
                 target: self.cursor_target(editor, tool, origin, resp.hover_pos()),
             };
-            ui.ctx().set_cursor_icon(cursor_icon(state));
+            let guide_axis = |vertical: bool| Target::Resize(if vertical { ResizeAxis::Horizontal } else { ResizeAxis::Vertical });
+            if let Some(g) = self.guide_drag {
+                state.target = guide_axis(g.vertical);
+            } else if tool == Tool::Select
+                && settings.show_guides
+                && !self.view_only
+                && state.target == Target::Nothing
+                && let Some(h) = resp.hover_pos()
+                && let Some(i) = self.guide_at(editor, origin, h)
+            {
+                state.target = guide_axis(editor.doc.guides[i].vertical);
+            }
+            let over_ruler = settings.show_rulers && self.guide_drag.is_none() && resp.hover_pos().is_some_and(|h| Self::in_rulers(rect, h));
+            ui.ctx().set_cursor_icon(if over_ruler && !panning { egui::CursorIcon::Default } else { cursor_icon(state) });
         }
 
         self.paint(&painter, rect, origin, editor, settings, tool, tool_state.gesture());
@@ -1265,7 +1633,8 @@ impl Canvas {
                                 editor.select_only(id);
                             }
                         }
-                        Drag::Move { start: pd }
+                        (self.snap_xs, self.snap_ys) = self.snap_targets(editor, settings);
+                        Drag::Move { start: pd, bounds: self.bounds_of(&editor.selection) }
                     }
                     None => {
                         self.current = pd;
@@ -1279,7 +1648,7 @@ impl Canvas {
             && let Some(cur) = pointer_doc
         {
             match self.drag {
-                Drag::Move { start } => {
+                Drag::Move { start, bounds } => {
                     let mut d = cur - start;
                     if mods.shift {
                         if d.x.abs() > d.y.abs() {
@@ -1291,6 +1660,23 @@ impl Canvas {
                     if settings.snap_to_grid && settings.grid_spacing_mm > 0.0 {
                         let g = settings.grid_spacing_mm;
                         d = Vec2::new((d.x / g).round() * g, (d.y / g).round() * g);
+                    }
+                    self.snap_lines = (None, None);
+                    if settings.smart_snapping
+                        && !mods.alt
+                        && let Some(b) = bounds
+                    {
+                        let (shift, x, y) = smart_snap(b + d, &self.snap_xs, &self.snap_ys, SMART_SNAP_PX / f64::from(self.view.zoom));
+                        if mods.shift && d.x == 0.0 {
+                            d.y += shift.y;
+                            self.snap_lines = (None, y);
+                        } else if mods.shift && d.y == 0.0 {
+                            d.x += shift.x;
+                            self.snap_lines = (x, None);
+                        } else {
+                            d += shift;
+                            self.snap_lines = (x, y);
+                        }
                     }
                     self.preview = Affine::translate(d);
                 }
@@ -1341,6 +1727,7 @@ impl Canvas {
             }
             self.preview = Affine::IDENTITY;
             self.drag = Drag::None;
+            self.snap_lines = (None, None);
         }
 
         if resp.clicked()
@@ -1378,7 +1765,8 @@ impl Canvas {
             && let (Drag::Create { start }, Some(cur)) = (self.drag, pointer_doc)
         {
             let mut c = self.snap(cur, settings);
-            if mods.shift {
+            self.shape_shift = mods.shift;
+            if mods.shift && tool != Tool::Polygon {
                 let d = c - start;
                 c = if tool == Tool::Line {
                     let step = std::f64::consts::FRAC_PI_4;
@@ -1396,7 +1784,7 @@ impl Canvas {
         {
             self.drag = Drag::None;
             if let Some((name, path)) = self.creation_path(tool, start, self.current) {
-                editor.add(Object::path(name, layer, path));
+                self.add_shape(editor, name, layer, path);
             }
         }
     }
@@ -1407,6 +1795,18 @@ impl Canvas {
             Tool::Rectangle if r.width() > 0.05 && r.height() > 0.05 => Some(("Rectangle", r.to_path(0.01))),
             Tool::Ellipse if r.width() > 0.05 && r.height() > 0.05 => {
                 Some(("Ellipse", ss_geom::kurbo::Ellipse::from_rect(r).to_path(0.001)))
+            }
+            Tool::RoundedRect if r.width() > 0.05 && r.height() > 0.05 => {
+                Some(("Rounded Rectangle", ss_geom::shapes::rounded_rect(r, self.corner_radius_mm)))
+            }
+            Tool::Polygon if a.distance(b) > 0.05 => {
+                let angle = if self.shape_shift { -std::f64::consts::FRAC_PI_2 } else { (b - a).atan2() };
+                let radius = a.distance(b);
+                Some(if self.polygon_star {
+                    ("Star", ss_geom::shapes::star(a, radius, self.polygon_sides, self.star_inner_ratio, angle))
+                } else {
+                    ("Polygon", ss_geom::shapes::polygon(a, radius, self.polygon_sides, angle))
+                })
             }
             Tool::Line if a.distance(b) > 0.05 => {
                 let mut p = BezPath::new();
@@ -1460,7 +1860,141 @@ impl Canvas {
         if closed {
             p.close_path();
         }
-        editor.add(Object::path("Polyline", layer, p));
+        self.add_shape(editor, "Polyline", layer, p);
+    }
+
+    /// Pen: click for a corner point, press and drag to pull out symmetric curve handles, click
+    /// the first point to close. Enter, Esc or a double-click finish an open path.
+    #[allow(clippy::too_many_arguments)]
+    fn pen_tool(
+        &mut self,
+        resp: &egui::Response,
+        editor: &mut Editor,
+        origin: Pos2,
+        press_doc: Option<Point>,
+        pointer_doc: Option<Point>,
+        settings: &Settings,
+        layer: LayerId,
+    ) {
+        if let Some(p) = resp.hover_pos() {
+            self.current = self.snap(self.view.to_doc(origin, p), settings);
+        }
+        if resp.double_clicked() {
+            self.finish_pen(editor, layer, false);
+            return;
+        }
+        let v = self.view;
+        let near_first = |pen: &[PenNode], p: Point| pen.len() >= 2 && v.to_screen(origin, pen[0].pos).distance(v.to_screen(origin, p)) <= 8.0;
+        if resp.drag_started_by(PointerButton::Primary)
+            && let Some(p) = press_doc
+        {
+            let p = self.snap(p, settings);
+            if near_first(&self.pen, p) {
+                self.finish_pen(editor, layer, true);
+                return;
+            }
+            self.pen.push(PenNode { pos: p, hin: None, hout: None });
+            self.pen_dragging = true;
+        }
+        if self.pen_dragging
+            && resp.dragged_by(PointerButton::Primary)
+            && let Some(c) = pointer_doc
+            && let Some(n) = self.pen.last_mut()
+        {
+            if v.to_screen(origin, c).distance(v.to_screen(origin, n.pos)) >= 3.0 {
+                n.hout = Some(c);
+                n.hin = Some(n.pos + (n.pos - c));
+            } else {
+                (n.hin, n.hout) = (None, None);
+            }
+        }
+        if resp.drag_stopped() {
+            self.pen_dragging = false;
+        } else if resp.clicked()
+            && let Some(p) = pointer_doc
+        {
+            let p = self.snap(p, settings);
+            if near_first(&self.pen, p) {
+                self.finish_pen(editor, layer, true);
+            } else if self.pen.last().is_none_or(|l| l.pos.distance(p) > 1e-6) {
+                self.pen.push(PenNode { pos: p, hin: None, hout: None });
+            }
+        }
+    }
+
+    /// Adds the Pen path drawn so far (closed back to its first point with `closed`).
+    fn finish_pen(&mut self, editor: &mut Editor, layer: LayerId, closed: bool) {
+        let nodes = std::mem::take(&mut self.pen);
+        self.pen_dragging = false;
+        if nodes.len() < 2 {
+            return;
+        }
+        self.add_shape(editor, "Pen Path", layer, pen_path(&nodes, closed));
+    }
+
+    /// Tool Options of the Rounded Rectangle, Polygon / Star and Style Eyedropper tools.
+    pub fn shape_options_ui(&mut self, ui: &mut egui::Ui, tool: Tool, unit: Units) {
+        let (f, suffix) = crate::app::units(unit);
+        match tool {
+            Tool::RoundedRect => {
+                ui.horizontal(|ui| {
+                    ui.label("Corner radius");
+                    let mut r = self.corner_radius_mm * f;
+                    if ui.add(egui::DragValue::new(&mut r).range(0.0..=(100.0 * f)).speed(0.1 * f).suffix(format!(" {suffix}"))).changed() {
+                        self.corner_radius_mm = r / f;
+                    }
+                });
+                ui.weak("Drag on the mat to draw; Shift makes a square.");
+            }
+            Tool::Polygon => {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.polygon_star, false, "Polygon");
+                    ui.selectable_value(&mut self.polygon_star, true, "Star");
+                });
+                let label = if self.polygon_star { "Points" } else { "Sides" };
+                crate::panels::labeled_slider(
+                    ui,
+                    label,
+                    egui::Slider::new(&mut self.polygon_sides, ss_geom::shapes::MIN_POLYGON_SIDES..=ss_geom::shapes::MAX_POLYGON_SIDES),
+                );
+                ui.add_enabled_ui(self.polygon_star, |ui| {
+                    crate::panels::labeled_slider(
+                        ui,
+                        "Inner radius",
+                        egui::Slider::new(&mut self.star_inner_ratio, ss_geom::shapes::MIN_STAR_INNER_RATIO..=ss_geom::shapes::MAX_STAR_INNER_RATIO)
+                            .fixed_decimals(2),
+                    )
+                    .on_hover_text("Inner corners as a fraction of the tip radius");
+                });
+                ui.weak("Drag out from the center; Shift keeps a corner pointing up.");
+            }
+            Tool::StyleEyedropper => {
+                match &self.new_shape_style {
+                    Some(s) => {
+                        ui.horizontal(|ui| {
+                            ui.label("New shapes:");
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 18.0), Sense::hover());
+                            let p = ui.painter();
+                            if let Some(fill) = s.fill {
+                                p.rect_filled(rect, 2.0, color32(fill));
+                            }
+                            p.rect_stroke(rect, 2.0, Stroke::new(2.0, color32(s.stroke)), StrokeKind::Inside);
+                            if !s.dash_mm.is_empty() {
+                                ui.weak("dashed");
+                            }
+                        });
+                        if ui.button("Use default style").on_hover_text("New shapes go back to the default red cut line").clicked() {
+                            self.new_shape_style = None;
+                        }
+                    }
+                    None => {
+                        ui.weak("New shapes use the default style.");
+                    }
+                }
+                ui.weak("Select shapes, then click another shape to copy its fill, line and dashes onto them. With nothing selected, the picked style is used for new shapes.");
+            }
+            _ => {}
+        }
     }
 
     fn freehand_tool(
@@ -1497,7 +2031,7 @@ impl Canvas {
                 pts.pop();
             }
             let opts = FitOptions { max_error: (1.0 / f64::from(self.view.zoom)).clamp(0.05, 2.0), ..FitOptions::default() };
-            editor.add(Object::path("Freehand", layer, fit_contour(&pts, closed, &opts)));
+            self.add_shape(editor, "Freehand", layer, fit_contour(&pts, closed, &opts));
         }
     }
 
@@ -1744,6 +2278,34 @@ impl Canvas {
         }
         painter.extend(shapes);
 
+        let p0 = v.to_screen(origin, Point::ZERO);
+        let axis_line = |vertical: bool, mm: f64, stroke: Stroke| {
+            if vertical {
+                let x = p0.x + mm as f32 * v.zoom;
+                painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], stroke);
+            } else {
+                let y = p0.y + mm as f32 * v.zoom;
+                painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], stroke);
+            }
+        };
+        if settings.show_guides {
+            for (i, g) in editor.doc.guides.iter().enumerate() {
+                if self.guide_drag.is_none_or(|d| d.index != Some(i)) {
+                    axis_line(g.vertical, g.position_mm, Stroke::new(1.0, GUIDE_COLOR));
+                }
+            }
+            if let Some(d) = self.guide_drag {
+                axis_line(d.vertical, d.pos_mm, Stroke::new(1.5, GUIDE_COLOR));
+            }
+        }
+        let snap_stroke = Stroke::new(1.0, SNAP_COLOR);
+        if let Some(x) = self.snap_lines.0 {
+            axis_line(true, x, snap_stroke);
+        }
+        if let Some(y) = self.snap_lines.1 {
+            axis_line(false, y, snap_stroke);
+        }
+
         let sel_stroke = Stroke::new(1.0, SELECTION_COLOR);
         if tool == Tool::EditPoints
             && let Some((id, m)) = Self::sole_path(editor)
@@ -1875,6 +2437,95 @@ impl Canvas {
             painter.add(Shape::line(pts, sel_stroke));
             painter.circle_stroke(v.to_screen(origin, self.points[0]), 6.0, sel_stroke);
         }
+        if tool == Tool::Pen && !self.pen.is_empty() {
+            let mut path = pen_path(&self.pen, false);
+            if !self.pen_dragging
+                && let Some(last) = self.pen.last()
+            {
+                match last.hout {
+                    Some(h) => path.curve_to(h, self.current, self.current),
+                    None => path.line_to(self.current),
+                }
+            }
+            for l in flatten(&path, RENDER_TOLERANCE) {
+                let pts = self.screen_points(origin, &l.points, Affine::IDENTITY);
+                if pts.len() >= 2 {
+                    painter.add(Shape::line(pts, sel_stroke));
+                }
+            }
+            for n in &self.pen {
+                let r = egui::Rect::from_center_size(v.to_screen(origin, n.pos), vec2(6.0, 6.0));
+                painter.rect_filled(r, 0.0, Color32::WHITE);
+                painter.rect_stroke(r, 0.0, sel_stroke, StrokeKind::Inside);
+            }
+            if let Some(n) = self.pen.last() {
+                let c = v.to_screen(origin, n.pos);
+                for h in [n.hin, n.hout].into_iter().flatten() {
+                    let hp = v.to_screen(origin, h);
+                    painter.line_segment([c, hp], Stroke::new(1.0, Color32::from_rgb(0x30, 0x60, 0xff)));
+                    painter.circle_filled(hp, 3.0, Color32::from_rgb(0x30, 0x60, 0xff));
+                }
+            }
+            painter.circle_stroke(v.to_screen(origin, self.pen[0].pos), 6.0, sel_stroke);
+        }
+        if settings.show_rulers {
+            self.paint_rulers(painter, rect, origin, settings.units, dark);
+        }
+    }
+
+    /// Rulers along the top and left edges, measured from the page's top-left corner, with a
+    /// hairline at the pointer position.
+    fn paint_rulers(&self, painter: &egui::Painter, rect: egui::Rect, origin: Pos2, units: Units, dark: bool) {
+        let v = self.view;
+        let (bg, fg) = if dark { (Color32::from_gray(50), Color32::from_gray(200)) } else { (Color32::from_gray(236), Color32::from_gray(70)) };
+        let top = egui::Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + RULER_PX));
+        let left = egui::Rect::from_min_max(rect.min, pos2(rect.left() + RULER_PX, rect.bottom()));
+        painter.rect_filled(top, 0.0, bg);
+        painter.rect_filled(left, 0.0, bg);
+        let edge = Stroke::new(1.0, fg.gamma_multiply(0.5));
+        painter.line_segment([pos2(rect.left(), top.bottom()), pos2(rect.right(), top.bottom())], edge);
+        painter.line_segment([pos2(left.right(), rect.top()), pos2(left.right(), rect.bottom())], edge);
+        let font = egui::FontId::proportional(9.0);
+        let p0 = v.to_screen(origin, Point::ZERO);
+        let (d0, d1) = (v.to_doc(origin, rect.min), v.to_doc(origin, rect.max));
+        let lengths = [RULER_PX * 0.6, RULER_PX * 0.4, RULER_PX * 0.22];
+        let tick = Stroke::new(1.0, fg);
+        let (ticks, unit) = ruler_ticks(units, f64::from(v.zoom), d0.x, d1.x);
+        for t in &ticks {
+            let x = p0.x + t.mm as f32 * v.zoom;
+            if x < left.right() || x > rect.right() {
+                continue;
+            }
+            painter.line_segment([pos2(x, top.bottom() - lengths[t.level as usize]), pos2(x, top.bottom())], tick);
+            if let Some(l) = &t.label {
+                painter.text(pos2(x + 2.0, top.top() + 1.0), egui::Align2::LEFT_TOP, l, font.clone(), fg);
+            }
+        }
+        let (ticks, _) = ruler_ticks(units, f64::from(v.zoom), d0.y, d1.y);
+        for t in &ticks {
+            let y = p0.y + t.mm as f32 * v.zoom;
+            if y < top.bottom() || y > rect.bottom() {
+                continue;
+            }
+            painter.line_segment([pos2(left.right() - lengths[t.level as usize], y), pos2(left.right(), y)], tick);
+            if let Some(l) = &t.label {
+                let galley = painter.layout_no_wrap(l.clone(), font.clone(), fg);
+                painter.add(egui::epaint::TextShape::new(pos2(left.left() + 1.0, y - 2.0), galley, fg).with_angle(-std::f32::consts::FRAC_PI_2));
+            }
+        }
+        if let Some(c) = self.cursor_mm {
+            let s = v.to_screen(origin, c);
+            let hair = Stroke::new(1.0, SELECTION_COLOR);
+            if s.x > left.right() && s.x < rect.right() {
+                painter.line_segment([pos2(s.x, top.top()), pos2(s.x, top.bottom())], hair);
+            }
+            if s.y > top.bottom() && s.y < rect.bottom() {
+                painter.line_segment([pos2(left.left(), s.y), pos2(left.right(), s.y)], hair);
+            }
+        }
+        let corner = egui::Rect::from_min_size(rect.min, vec2(RULER_PX, RULER_PX));
+        painter.rect_filled(corner, 0.0, bg);
+        painter.text(corner.center(), egui::Align2::CENTER_CENTER, unit, egui::FontId::proportional(8.0), fg);
     }
 }
 
@@ -1906,6 +2557,356 @@ fn context_menu(ui: &mut egui::Ui, editor: &Editor, actions: &mut Vec<Action>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, Modifiers};
+    use ss_geom::PathEl;
+
+    /// Drives `Canvas::show` with synthetic pointer and key events on an 800 × 600 point screen.
+    struct Harness {
+        ctx: egui::Context,
+        canvas: Canvas,
+        ed: Editor,
+        tools: ToolState,
+        settings: Settings,
+        time: f64,
+        mods: Modifiers,
+        status: String,
+        actions: Vec<Action>,
+    }
+
+    impl Harness {
+        fn new(tool: Tool) -> Self {
+            let settings = Settings { snap_to_grid: false, ..Settings::default() };
+            let mut tools = ToolState::default();
+            tools.set_active(tool);
+            let mut h = Self {
+                ctx: egui::Context::default(),
+                canvas: Canvas::default(),
+                ed: Editor::new(Document::default()),
+                tools,
+                settings,
+                time: 0.0,
+                mods: Modifiers::NONE,
+                status: String::new(),
+                actions: Vec::new(),
+            };
+            h.frame(vec![]);
+            h
+        }
+
+        fn frame_dt(&mut self, mut events: Vec<Event>, dt: f64) {
+            self.time += dt;
+            events.insert(0, Event::ModifiersChanged(self.mods));
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let layer = self.ed.doc.default_layer();
+            let out = self.ctx.run_ui(raw, |ui| {
+                self.canvas.show(ui, &mut self.ed, &mut self.tools, &self.settings, layer, &mut self.actions, &mut self.status);
+            });
+            out.drop_without_applying_deltas();
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.frame_dt(events, 0.2);
+        }
+
+        fn set_tool(&mut self, tool: Tool) {
+            self.tools.set_active(tool);
+            self.canvas.cancel_interaction();
+        }
+
+        fn at(&self, x: f64, y: f64) -> Pos2 {
+            self.canvas.view.to_screen(self.canvas.last_rect.center(), Point::new(x, y))
+        }
+
+        fn button(&self, pos: Pos2, pressed: bool) -> Event {
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: self.mods }
+        }
+
+        fn press(&mut self, s: Pos2) {
+            let e = self.button(s, true);
+            self.frame(vec![Event::PointerMoved(s), e]);
+        }
+
+        fn move_to(&mut self, s: Pos2) {
+            self.frame(vec![Event::PointerMoved(s)]);
+        }
+
+        fn release(&mut self, s: Pos2) {
+            let e = self.button(s, false);
+            self.frame(vec![Event::PointerMoved(s), e]);
+        }
+
+        fn click(&mut self, s: Pos2) {
+            self.press(s);
+            self.release(s);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.press(from);
+            self.move_to(from.lerp(to, 0.5));
+            self.move_to(to);
+            self.release(to);
+        }
+
+        fn key(&mut self, key: Key) {
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: self.mods }]);
+        }
+
+        fn square(&mut self, x: f64, y: f64, s: f64) -> ObjectId {
+            let l = self.ed.doc.default_layer();
+            self.ed.add(Object::path("sq", l, Rect::new(x, y, x + s, y + s).to_path(0.01)))
+        }
+
+        fn bounds(&self, id: ObjectId) -> Rect {
+            self.ed.doc.find(id).unwrap().bounds().unwrap()
+        }
+
+        fn newest_path(&self) -> BezPath {
+            match &self.ed.doc.objects.last().unwrap().kind {
+                ObjectKind::Path { path, .. } => (*path.0).clone(),
+                _ => panic!("not a path"),
+            }
+        }
+    }
+
+    fn corners(p: &BezPath) -> usize {
+        p.elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::CurveTo(..))).count()
+    }
+
+    #[test]
+    fn ruler_ticks_adapt_to_zoom_and_units() {
+        let labels = |t: &[RulerTick]| t.iter().filter_map(|t| t.label.clone()).collect::<Vec<_>>();
+        // Zoomed out, a millimeter ruler counts in centimeters.
+        let (t, unit) = ruler_ticks(Units::Mm, 2.0, 0.0, 100.0);
+        assert_eq!(unit, "cm");
+        assert_eq!(labels(&t), ["0", "5", "10"]);
+        assert!(t.iter().any(|t| t.level == 2 && (t.mm - 5.0).abs() < 1e-9), "5 mm minor ticks");
+        // Zoomed in it counts in millimeters with half-millimeter ticks.
+        let (t, unit) = ruler_ticks(Units::Mm, 20.0, 0.0, 10.0);
+        assert_eq!(unit, "mm");
+        assert_eq!(labels(&t), ["0", "5", "10"]);
+        assert!(t.iter().any(|t| (t.mm - 0.5).abs() < 1e-9));
+        // Inches at 100 % subdivide to sixteenths with a half-inch mark.
+        let (t, unit) = ruler_ticks(Units::Inch, f64::from(ACTUAL_SIZE_ZOOM), 0.0, 50.8);
+        assert_eq!(unit, "in");
+        assert_eq!(labels(&t), ["0", "1", "2"]);
+        assert!(t.iter().any(|t| t.level == 1 && (t.mm - 12.7).abs() < 1e-9));
+        assert_eq!(t.iter().filter(|t| t.mm < 25.4 - 1e-9).count(), 16);
+        // Labels never crowd closer than about 50 points at any zoom.
+        for zoom in [0.05, 0.3, 1.0, 3.78, 12.0, 80.0, 400.0] {
+            for units in [Units::Mm, Units::Inch] {
+                let (t, _) = ruler_ticks(units, zoom, -100.0, 400.0);
+                let majors: Vec<f64> = t.iter().filter(|t| t.label.is_some()).map(|t| t.mm).collect();
+                for w in majors.windows(2) {
+                    assert!((w[1] - w[0]) * zoom >= 49.9, "{units:?} at {zoom}: labels {:.2} pt apart", (w[1] - w[0]) * zoom);
+                }
+            }
+        }
+        // Negative positions (left of the page) are labeled too.
+        let (t, _) = ruler_ticks(Units::Mm, 2.0, -60.0, 0.0);
+        assert_eq!(labels(&t), ["-5", "0"]);
+    }
+
+    #[test]
+    fn smart_snap_pulls_the_nearest_edge_or_center_within_tolerance() {
+        let r = Rect::new(10.0, 10.0, 30.0, 20.0);
+        let (d, x, y) = smart_snap(r, &[31.5, 50.0], &[16.0], 2.0);
+        assert_eq!((d, x, y), (Vec2::new(1.5, 1.0), Some(31.5), Some(16.0)), "right edge to 31.5, center to 16");
+        let (d, x, y) = smart_snap(r, &[33.0], &[], 2.0);
+        assert_eq!((d, x, y), (Vec2::ZERO, None, None), "targets out of reach are ignored");
+        let (d, _, _) = smart_snap(r, &[9.0, 20.5], &[], 2.0);
+        assert_eq!(d.x, 0.5, "the closest of several candidates wins (center to 20.5)");
+    }
+
+    #[test]
+    fn pen_path_is_straight_between_corners_and_curved_at_handles() {
+        let c = |x, y| PenNode { pos: Point::new(x, y), hin: None, hout: None };
+        let open = pen_path(&[c(0.0, 0.0), c(10.0, 0.0), c(10.0, 10.0)], false);
+        assert!(open.elements().iter().all(|e| !matches!(e, PathEl::CurveTo(..) | PathEl::ClosePath)));
+        let smooth = PenNode { pos: Point::new(10.0, 0.0), hin: Some(Point::new(5.0, -5.0)), hout: Some(Point::new(15.0, 5.0)) };
+        let closed = pen_path(&[c(0.0, 0.0), smooth, c(10.0, 10.0)], true);
+        let curves = closed.elements().iter().filter(|e| matches!(e, PathEl::CurveTo(..))).count();
+        assert_eq!(curves, 2, "both segments touching the smooth point curve");
+        assert!(matches!(closed.elements().last(), Some(PathEl::ClosePath)));
+        assert!(pen_path(&[], true).elements().is_empty());
+    }
+
+    #[test]
+    fn guides_come_out_of_the_rulers_move_and_go_back() {
+        let mut h = Harness::new(Tool::Select);
+        let x = h.at(80.0, 0.0).x;
+        // Out of the top ruler and onto the mat: a horizontal guide where the pointer let go.
+        let drop = h.at(80.0, 50.0);
+        h.press(pos2(x, RULER_PX / 2.0));
+        h.move_to(pos2(x, 80.0));
+        h.move_to(drop);
+        assert!(h.ed.doc.guides.is_empty(), "nothing is added before the drop");
+        h.release(drop);
+        assert_eq!(h.ed.doc.guides, [Guide { vertical: false, position_mm: 50.0 }]);
+        // Dragging the guide moves it.
+        let to = h.at(120.0, 100.0);
+        h.drag(drop, to);
+        assert_eq!(h.ed.doc.guides, [Guide { vertical: false, position_mm: 100.0 }]);
+        // A vertical one comes out of the left ruler.
+        h.drag(pos2(RULER_PX / 2.0, h.at(0.0, 200.0).y), h.at(30.0, 200.0));
+        assert_eq!(h.ed.doc.guides[1], Guide { vertical: true, position_mm: 30.0 });
+        // Dragged back onto a ruler, a guide is removed.
+        h.drag(to, pos2(to.x, RULER_PX / 2.0));
+        assert_eq!(h.ed.doc.guides, [Guide { vertical: true, position_mm: 30.0 }]);
+        // Double-clicking a guide removes it too.
+        let g = h.at(30.0, 150.0);
+        for pressed in [true, false, true, false] {
+            let e = h.button(g, pressed);
+            h.frame_dt(vec![Event::PointerMoved(g), e], 0.05);
+        }
+        assert!(h.ed.doc.guides.is_empty(), "{}", h.status);
+        let labels: Vec<String> = std::iter::from_fn(|| h.ed.undo()).collect();
+        assert_eq!(labels, ["Remove Guide", "Remove Guide", "Add Guide", "Move Guide", "Add Guide"]);
+        // A drag that starts on a ruler never reaches the tools.
+        h.set_tool(Tool::Rectangle);
+        h.drag(pos2(300.0, RULER_PX / 2.0), pos2(300.0, RULER_PX / 3.0));
+        h.drag(pos2(RULER_PX / 3.0, 300.0), pos2(RULER_PX / 2.0, 400.0));
+        assert!(h.ed.doc.objects.is_empty() && h.ed.doc.guides.is_empty());
+        // With guides hidden, rulers do not make new ones.
+        h.settings.show_guides = false;
+        h.set_tool(Tool::Select);
+        h.drag(pos2(x, RULER_PX / 2.0), drop);
+        assert!(h.ed.doc.guides.is_empty());
+    }
+
+    #[test]
+    fn moving_snaps_to_guides_and_objects_unless_alt_is_held() {
+        let mut h = Harness::new(Tool::Select);
+        let id = h.square(10.0, 10.0, 20.0);
+        let other = h.square(100.0, 60.0, 10.0);
+        h.ed.add_guide(Guide { vertical: true, position_mm: 50.0 }).unwrap();
+        // Moved 18 mm right, the right edge comes within 3 mm (6 points) of the guide and lands on it.
+        h.press(h.at(20.0, 20.0));
+        h.move_to(h.at(29.0, 20.0));
+        h.move_to(h.at(38.0, 20.0));
+        assert_eq!(h.canvas.snap_lines.0, Some(50.0), "the guide lights up while snapped");
+        h.release(h.at(38.0, 20.0));
+        let b = h.bounds(id);
+        assert!((b.x1 - 50.0).abs() < 1e-9 && (b.y0 - 10.0).abs() < 1e-9, "{b:?}");
+        assert_eq!(h.canvas.snap_lines, (None, None), "indicators disappear on release");
+        // Alt moves freely.
+        h.mods = Modifiers::ALT;
+        h.press(h.at(40.0, 20.0));
+        h.move_to(h.at(60.0, 20.0));
+        h.move_to(h.at(42.5, 20.0));
+        h.release(h.at(42.5, 20.0));
+        h.mods = Modifiers::NONE;
+        assert!((h.bounds(id).x1 - 52.5).abs() < 1e-9, "{:?}", h.bounds(id));
+        // Another object's edge and the page center are targets too.
+        h.drag(h.at(40.0, 20.0), h.at(40.0, 69.0));
+        let b = h.bounds(id);
+        assert!((b.y1 - 70.0).abs() < 1e-9 || (b.y0 - 60.0).abs() < 1e-9 || (b.center().y - 65.0).abs() < 1e-9, "{b:?} vs {:?}", h.bounds(other));
+        h.settings.smart_snapping = false;
+        let before = h.bounds(id);
+        h.drag(h.at(40.0, 65.0), h.at(41.0, 85.0));
+        let after = h.bounds(id);
+        assert!(((after.x0 - before.x0) - 1.0).abs() < 1e-9 && ((after.y0 - before.y0) - 20.0).abs() < 1e-9, "snapping off moves exactly");
+    }
+
+    #[test]
+    fn pen_clicks_corners_drags_curves_and_closes_on_the_first_point() {
+        let mut h = Harness::new(Tool::Pen);
+        h.click(h.at(20.0, 20.0));
+        h.click(h.at(60.0, 20.0));
+        // Press and drag pulls symmetric handles out of the new point.
+        h.press(h.at(60.0, 60.0));
+        h.move_to(h.at(70.0, 60.0));
+        h.move_to(h.at(80.0, 60.0));
+        h.release(h.at(80.0, 60.0));
+        let last = *h.canvas.pen.last().unwrap();
+        assert_eq!((last.hout, last.hin), (Some(Point::new(80.0, 60.0)), Some(Point::new(40.0, 60.0))));
+        assert!(h.ed.doc.objects.is_empty(), "nothing is added until the path is finished");
+        // Clicking the first point closes the path.
+        h.click(h.at(20.0, 20.0));
+        assert_eq!(h.ed.doc.objects.len(), 1);
+        let p = h.newest_path();
+        assert!(matches!(p.elements().last(), Some(PathEl::ClosePath)));
+        assert_eq!(p.elements().iter().filter(|e| matches!(e, PathEl::CurveTo(..))).count(), 2);
+        assert!(h.canvas.pen.is_empty());
+        assert_eq!(h.ed.history.undo_label(), Some("Add"));
+        // Enter finishes an open path; Esc does too.
+        h.click(h.at(100.0, 20.0));
+        h.click(h.at(140.0, 20.0));
+        h.key(Key::Enter);
+        assert_eq!(h.ed.doc.objects.len(), 2);
+        assert!(!matches!(h.newest_path().elements().last(), Some(PathEl::ClosePath)));
+        h.click(h.at(100.0, 80.0));
+        h.click(h.at(140.0, 80.0));
+        h.click(h.at(140.0, 120.0));
+        h.key(Key::Escape);
+        assert_eq!(h.ed.doc.objects.len(), 3);
+        assert_eq!(corners(&h.newest_path()), 3);
+        // A single point is not a path.
+        h.click(h.at(200.0, 200.0));
+        h.key(Key::Enter);
+        assert_eq!(h.ed.doc.objects.len(), 3);
+    }
+
+    #[test]
+    fn rounded_rectangle_and_polygon_tools_use_their_options() {
+        let mut h = Harness::new(Tool::RoundedRect);
+        h.canvas.corner_radius_mm = 5.0;
+        h.drag(h.at(10.0, 10.0), h.at(50.0, 40.0));
+        let p = h.newest_path();
+        let b = p.bounding_box();
+        assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 30.0).abs() < 1e-6, "{b:?}");
+        assert_eq!(p.elements().iter().filter(|e| matches!(e, PathEl::CurveTo(..))).count(), 4, "four round corners");
+        assert_eq!(h.ed.doc.objects.last().unwrap().name, "Rounded Rectangle");
+
+        h.set_tool(Tool::Polygon);
+        h.canvas.polygon_sides = 5;
+        h.drag(h.at(100.0, 100.0), h.at(100.0, 80.0));
+        let p = h.newest_path();
+        assert_eq!(corners(&p), 5);
+        let top = p.bounding_box();
+        assert!((top.y0 - 80.0).abs() < 1e-6, "the first corner sits under the pointer: {top:?}");
+        h.canvas.polygon_star = true;
+        h.canvas.star_inner_ratio = 0.4;
+        h.mods = Modifiers::SHIFT;
+        h.drag(h.at(200.0, 100.0), h.at(220.0, 100.0));
+        h.mods = Modifiers::NONE;
+        let p = h.newest_path();
+        assert_eq!(corners(&p), 10, "a five-point star has ten corners");
+        assert!((p.bounding_box().y0 - 80.0).abs() < 1e-6, "Shift keeps a tip pointing straight up");
+        assert_eq!(h.ed.doc.objects.last().unwrap().name, "Star");
+    }
+
+    #[test]
+    fn eyedropper_copies_style_onto_the_selection_or_onto_new_shapes() {
+        let mut h = Harness::new(Tool::StyleEyedropper);
+        let a = h.square(10.0, 10.0, 20.0);
+        let b = h.square(60.0, 60.0, 20.0);
+        let blue = Style { dash_mm: vec![2.0, 1.0], ..Style::paper(ss_doc::Rgba::rgb(0, 0, 200)) };
+        h.ed.doc.find_mut(b).unwrap().style = blue.clone();
+        h.ed.select_only(a);
+        h.click(h.at(70.0, 70.0));
+        assert_eq!(h.ed.doc.find(a).unwrap().style, blue, "{}", h.status);
+        assert_eq!(h.ed.selection, [a], "the eyedropper does not change the selection");
+        assert_eq!(h.ed.undo().as_deref(), Some("Match Style"));
+        assert_eq!(h.ed.doc.find(a).unwrap().style, Style::default(), "one undo step restores it");
+        h.ed.redo();
+        // With nothing selected the style is kept for new shapes.
+        h.ed.selection.clear();
+        h.click(h.at(70.0, 70.0));
+        assert_eq!(h.canvas.new_shape_style.as_ref(), Some(&blue));
+        h.set_tool(Tool::Rectangle);
+        h.drag(h.at(120.0, 120.0), h.at(140.0, 140.0));
+        assert_eq!(h.ed.doc.objects.last().unwrap().style, blue);
+        // Clicking empty space with nothing selected goes back to the default style.
+        h.ed.selection.clear();
+        h.set_tool(Tool::StyleEyedropper);
+        h.click(h.at(170.0, 200.0));
+        assert_eq!(h.canvas.new_shape_style, None, "{}", h.status);
+    }
 
     #[test]
     fn view_fit_centers_rect_at_any_aspect_ratio_and_keeps_center_on_resize() {

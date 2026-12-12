@@ -154,6 +154,10 @@ pub fn properties(ui: &mut Ui, editor: &mut Editor, bounds: Option<Rect>, unit: 
             ObjectKind::Group { .. } => "Group",
             ObjectKind::Image(_) => "Image",
         };
+        let on_path = match &obj.kind {
+            ObjectKind::Text { data, .. } => data.path.as_ref().map(|p| (p.start_offset_mm, p.vertical_offset_mm, p.flip)),
+            _ => None,
+        };
         let name_id = ui.scope_id().with("name");
         let mut name = ui.data(|d| d.get_temp::<String>(name_id)).unwrap_or_else(|| old_name.clone());
         ui.horizontal(|ui| {
@@ -184,8 +188,40 @@ pub fn properties(ui: &mut Ui, editor: &mut Editor, bounds: Option<Rect>, unit: 
                 }
             });
         }
+        if let Some((start, vertical, flip)) = on_path {
+            ui.add_space(4.0);
+            ui.strong("Text on path");
+            let current = [start * f, vertical * f];
+            let mut draft = Draft::new(ui, "text-path", current);
+            let step = if unit == Units::Inch { 0.01 } else { 0.2 };
+            egui::Grid::new("text-path").num_columns(2).spacing([6.0, 4.0]).show(ui, |ui| {
+                ui.label("Start offset").on_hover_text("Distance along the path before the first letter");
+                draft.field(ui, 0, step, &suffix, decimals);
+                ui.end_row();
+                ui.label("Vertical offset").on_hover_text("Lifts the letters off the path; negative values sink them below it");
+                draft.field(ui, 1, step, &suffix, decimals);
+                ui.end_row();
+            });
+            let mut flipped = flip;
+            if ui.checkbox(&mut flipped, "Flip to the other side").changed() {
+                actions.push(Action::TextPathOptions { start_mm: start, vertical_mm: vertical, flip: flipped });
+            }
+            if let Some(v) = draft.finish(ui)
+                && v != current
+            {
+                actions.push(Action::TextPathOptions { start_mm: v[0] / f, vertical_mm: v[1] / f, flip });
+            }
+            if ui.button("Release from Path").on_hover_text("Set the text in a straight line again").clicked() {
+                actions.push(Action::ReleaseTextFromPath);
+            }
+        }
     } else {
         ui.label(format!("{n} objects selected"));
+        if editor.text_path_pair().is_some()
+            && ui.button("Fit Text to Path").on_hover_text("Run the text along the selected path").clicked()
+        {
+            actions.push(Action::FitTextToPath);
+        }
     }
     ui.separator();
 
@@ -290,23 +326,72 @@ pub fn properties(ui: &mut Ui, editor: &mut Editor, bounds: Option<Rect>, unit: 
         report(status, editor.set_style(|s| s.fill = Some(c)));
     }
     ui.separator();
+    let many = n >= 2;
     ui.horizontal_wrapped(|ui| {
-        let many = n >= 2;
         for (label, a, on) in [
             ("Group", Action::Group, many),
             ("Ungroup", Action::Ungroup, true),
-            ("Weld", Action::Weld, many),
             ("Make Compound", Action::MakeCompound, many),
             ("Release Compound", Action::ReleaseCompound, true),
-            ("Subtract", Action::Subtract, many),
-            ("Intersect", Action::Intersect, many),
-            ("Offset…", Action::OffsetDialog, true),
         ] {
             if ui.add_enabled(on, egui::Button::new(label)).clicked() {
                 actions.push(a);
             }
         }
     });
+    ui.label("Modify");
+    ui.horizontal_wrapped(|ui| {
+        for (label, a, on, tip) in [
+            ("Weld", Action::Weld, many, "Join overlapping shapes into one outline"),
+            ("Subtract", Action::Subtract, many, "Cut the front shapes out of the backmost one"),
+            ("Subtract All", Action::SubtractAll, many, "Cut the frontmost shape out of every shape behind it and keep it"),
+            ("Intersect", Action::Intersect, many, "Keep only where the shapes overlap"),
+            ("Crop", Action::Crop, many, "Trim the shapes behind the frontmost one to its outline; the front shape is used up"),
+            ("Divide", Action::Divide, many, "Cut the shapes along each other's outlines into separate pieces"),
+            ("Offset…", Action::OffsetDialog, true, "Grow or shrink the outline"),
+            ("Simplify…", Action::SimplifyDialog, true, "Remove redundant points from the selected paths"),
+        ] {
+            if ui.add_enabled(on, egui::Button::new(label)).on_hover_text(tip).clicked() {
+                actions.push(a);
+            }
+        }
+    });
+}
+
+/// Nest Selected on Mat settings, shared by the Replicate drawer and the Object menu dialog.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NestOptions {
+    pub padding_mm: f64,
+    pub allow_rotate: bool,
+}
+
+impl Default for NestOptions {
+    fn default() -> Self {
+        Self { padding_mm: 3.0, allow_rotate: true }
+    }
+}
+
+pub(crate) fn nest_controls(ui: &mut Ui, nest: &mut NestOptions, unit: Units) {
+    let (f, suffix) = units(unit);
+    let decimals = if unit == Units::Inch { 3 } else { 1 };
+    ui.horizontal(|ui| {
+        ui.label("Padding");
+        let mut p = nest.padding_mm * f;
+        let r = ui.add(DragValue::new(&mut p).speed(0.1 * f).range(0.0..=(50.0 * f)).suffix(format!(" {suffix}")).fixed_decimals(decimals));
+        if r.on_hover_text("Space kept between pieces and around the cut border").changed() {
+            nest.padding_mm = p / f;
+        }
+    });
+    ui.checkbox(&mut nest.allow_rotate, "Allow 90° rotation");
+}
+
+/// Status line for a Nest result.
+pub(crate) fn nest_report(r: Result<(usize, usize), ss_doc::EditError>) -> String {
+    match r {
+        Ok((placed, total)) if placed == total => format!("Nested all {total} object(s) on the mat"),
+        Ok((placed, total)) => format!("Nested {placed} of {total} objects; {} did not fit and wait to the right of the mat", total - placed),
+        Err(e) => e.to_string(),
+    }
 }
 
 type LayerOp = Box<dyn FnOnce(&mut Editor, &mut LayerId)>;
@@ -593,7 +678,7 @@ pub fn page(ui: &mut Ui, editor: &mut Editor, settings: &mut Settings, mat: &mut
 }
 
 /// Replicate panel: directional duplicates, mirror copies, rows/columns, custom grid, and Fill Page.
-pub fn replicate(ui: &mut Ui, editor: &mut Editor, unit: Units, status: &mut String) {
+pub fn replicate(ui: &mut Ui, editor: &mut Editor, unit: Units, nest: &mut NestOptions, status: &mut String) {
     if editor.selection.is_empty() {
         ui.weak("Select one or more objects to replicate.");
         return;
@@ -681,5 +766,16 @@ pub fn replicate(ui: &mut Ui, editor: &mut Editor, unit: Units, status: &mut Str
 
     if ui.button("Fill Page").on_hover_text("Auto-nest copies across the active media inside its cut border").clicked() {
         report(status, editor.replicate_selected(ReplicateOp::FillPage { gap_x_mm, gap_y_mm }));
+    }
+
+    ui.separator();
+    ui.label("Nest");
+    nest_controls(ui, nest, unit);
+    if ui
+        .button("Nest Selected on Mat")
+        .on_hover_text("Pack the selected objects tightly inside the cut border, clear of registration marks")
+        .clicked()
+    {
+        *status = nest_report(editor.nest_selected(nest.padding_mm, nest.allow_rotate));
     }
 }

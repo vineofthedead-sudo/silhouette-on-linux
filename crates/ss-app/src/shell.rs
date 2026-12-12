@@ -33,7 +33,8 @@ pub enum DockPanel {
     TraceWand,
     Replicate,
     Layers,
-    /// Brush and point options of the Edit Points and Eraser tools; only offered while one is active.
+    /// Options of the active tool (points, brush, corner radius, sides, picked style); only
+    /// offered while a tool that has some is active.
     ToolOptions,
 }
 
@@ -69,7 +70,7 @@ impl DockPanel {
 /// Whether `tool` has options of its own that live in the Tool Options drawer. The Magic Wand's
 /// options sit in the Trace & Magic Wand drawer instead.
 pub fn tool_options_available(tool: Tool) -> bool {
-    matches!(tool, Tool::EditPoints | Tool::Eraser)
+    matches!(tool, Tool::EditPoints | Tool::Eraser | Tool::RoundedRect | Tool::Polygon | Tool::StyleEyedropper)
 }
 
 /// Session-only chrome state. The app starts in Design mode with every drawer closed so the

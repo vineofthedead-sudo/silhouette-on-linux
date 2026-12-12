@@ -64,8 +64,24 @@ pub enum Action {
     ReleaseCompound,
     Weld,
     Subtract,
+    SubtractAll,
     Intersect,
+    Crop,
+    Divide,
     OffsetDialog,
+    /// Object → Simplify Path…: tolerance dialog with a live point count.
+    SimplifyDialog,
+    NestDialog,
+    FitTextToPath,
+    /// New placement of the selected text along its path.
+    TextPathOptions { start_mm: f64, vertical_mm: f64, flip: bool },
+    ReleaseTextFromPath,
+    ClearGuides,
+    /// Sets the interface scale (1.0 = 100 %).
+    SetUiScale(f32),
+    /// Next larger (`true`) or smaller UI Scale preset.
+    StepUiScale(bool),
+    ResetUiScale,
     GroupByColor,
     ConvertTextToPaths,
     /// Opens the text dialog for a new text object with its top-left corner at (x, y) mm.
@@ -102,6 +118,15 @@ struct OffsetDialog {
     join: Join,
 }
 
+/// Cached Simplify Path point counts for `(tolerance bits, selection)`, recomputed only when
+/// either changes; the counts are `None` while they are being computed.
+type SimplifyPreview = (u64, Vec<ObjectId>, Option<(usize, usize)>);
+
+struct SimplifyDialog {
+    tolerance_mm: f64,
+    preview: Option<SimplifyPreview>,
+}
+
 struct TextDialog {
     /// The text object being edited, or `None` for a new one.
     target: Option<ObjectId>,
@@ -134,6 +159,9 @@ pub struct StudioApp {
     shell: ShellState,
     /// Keep proportions when the Quick-Access W/H fields change the size.
     lock_aspect: bool,
+    simplify: Option<SimplifyDialog>,
+    nest: panels::NestOptions,
+    nest_dialog: bool,
 }
 
 fn shortcut(m: Modifiers, k: Key) -> KeyboardShortcut {
@@ -143,7 +171,13 @@ fn shortcut(m: Modifiers, k: Key) -> KeyboardShortcut {
 fn shortcuts() -> Vec<(KeyboardShortcut, Action)> {
     let c = Modifiers::COMMAND;
     let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+    let ca = Modifiers::COMMAND | Modifiers::ALT;
+    // Ctrl+Alt shortcuts come first: a pattern without Alt also matches a press with it.
     vec![
+        (shortcut(ca, Key::Equals), Action::StepUiScale(true)),
+        (shortcut(ca, Key::Plus), Action::StepUiScale(true)),
+        (shortcut(ca, Key::Minus), Action::StepUiScale(false)),
+        (shortcut(ca, Key::Num0), Action::ResetUiScale),
         (shortcut(cs, Key::Z), Action::Redo),
         (shortcut(c, Key::Z), Action::Undo),
         (shortcut(c, Key::Y), Action::Redo),
@@ -174,6 +208,21 @@ fn shortcuts() -> Vec<(KeyboardShortcut, Action)> {
         (shortcut(Modifiers::NONE, Key::Delete), Action::Delete),
         (shortcut(Modifiers::NONE, Key::Backspace), Action::Delete),
     ]
+}
+
+/// Consumes this frame's keyboard shortcuts. While sending, Delete is ignored so nothing on the
+/// mat can be removed by a stray key.
+fn shortcut_actions(ctx: &egui::Context, designing: bool) -> Vec<Action> {
+    let mut actions = Vec::new();
+    for (s, a) in shortcuts() {
+        if !designing && a == Action::Delete {
+            continue;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&s)) {
+            actions.push(a);
+        }
+    }
+    actions
 }
 
 impl StudioApp {
@@ -210,8 +259,14 @@ impl StudioApp {
             last_title: String::new(),
             shell: ShellState::default(),
             lock_aspect: true,
+            simplify: None,
+            nest: panels::NestOptions::default(),
+            nest_dialog: false,
         };
         app.apply_theme(&cc.egui_ctx);
+        // Ctrl+Plus/Minus/0 zoom the canvas; UI Scale has its own Ctrl+Alt shortcuts.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        cc.egui_ctx.set_zoom_factor(app.settings.ui_scale());
         let page = app.ws.tab().editor.doc.page.rect();
         app.canvas.fit_to(app.canvas.fit_rect(page));
         if let Some(f) = file {
@@ -226,6 +281,42 @@ impl StudioApp {
             Theme::Light => egui::ThemePreference::Light,
             Theme::Dark => egui::ThemePreference::Dark,
         });
+    }
+
+    fn set_ui_scale(&mut self, ctx: &egui::Context, scale: f32) {
+        self.settings.set_ui_scale(scale);
+        let s = self.settings.ui_scale();
+        ctx.set_zoom_factor(s);
+        self.save_settings();
+        self.status = format!("UI scale {:.0} %", s * 100.0);
+    }
+
+    /// Lays out text `id` again with `data` and stores it as one undo step labeled `label`.
+    fn relayout_text(&mut self, id: ObjectId, label: &str, data: TextData, transform: Affine, done: &str) {
+        let layout = match self.fonts().0.layout(&data) {
+            Ok(l) => l,
+            Err(e) => {
+                self.status = format!("{label}: {e}");
+                return;
+            }
+        };
+        let overflow = layout.overflow_glyphs;
+        self.status = match self.ws.tab_mut().editor.set_text_layout(id, label, data, layout.outlines, transform) {
+            Ok(()) if overflow > 0 => format!("{done}; {overflow} letter(s) ran past the end of the path"),
+            Ok(()) => done.to_string(),
+            Err(e) => e.to_string(),
+        };
+    }
+
+    /// The single selected text object that sits on a path.
+    fn selected_path_text(&self) -> Option<(ObjectId, TextData, Affine)> {
+        let ed = &self.ws.tab().editor;
+        let [id] = ed.selection.as_slice() else { return None };
+        let o = ed.doc.find(*id)?;
+        match &o.kind {
+            ObjectKind::Text { data, .. } if data.path.is_some() => Some((o.id, data.clone(), o.transform)),
+            _ => None,
+        }
     }
 
     fn save_settings(&mut self) {
@@ -417,12 +508,17 @@ impl StudioApp {
             None => {
                 let mut o = Object::text(self.ws.tab_mut().active_layer, data.clone(), layout.outlines);
                 o.transform = Affine::translate(at.to_vec2());
+                if let Some(s) = &self.canvas.new_shape_style {
+                    o.style = s.clone();
+                }
                 self.ws.tab_mut().editor.add(o);
                 Ok(())
             }
         };
         self.report(r);
-        self.status = if layout.missing_glyphs > 0 {
+        self.status = if layout.overflow_glyphs > 0 {
+            format!("{} letter(s) ran past the end of the path", layout.overflow_glyphs)
+        } else if layout.missing_glyphs > 0 {
             format!("{} has no glyph for {} character(s)", layout.face.family, layout.missing_glyphs)
         } else if layout.face.family != data.font_family {
             format!("Using {} in place of {}", layout.face.family, data.font_family)
@@ -609,6 +705,70 @@ impl StudioApp {
                 let r = self.ws.tab_mut().editor.intersect();
                 self.report(r);
             }
+            Action::SubtractAll => {
+                self.status = match self.ws.tab_mut().editor.subtract_all() {
+                    Ok(n) => format!("Subtract All cut {n} shape(s)"),
+                    Err(e) => e.to_string(),
+                };
+            }
+            Action::Crop => {
+                self.status = match self.ws.tab_mut().editor.crop() {
+                    Ok(n) => format!("Crop kept {n} shape(s)"),
+                    Err(e) => e.to_string(),
+                };
+            }
+            Action::Divide => {
+                self.status = match self.ws.tab_mut().editor.divide() {
+                    Ok(n) => format!("Divide made {n} piece(s)"),
+                    Err(e) => e.to_string(),
+                };
+            }
+            Action::SimplifyDialog => {
+                let ed = &self.ws.tab().editor;
+                if ed.selected().iter().any(|o| matches!(o.kind, ObjectKind::Path { .. })) {
+                    self.simplify = Some(SimplifyDialog { tolerance_mm: self.canvas.simplify_tolerance_mm, preview: None });
+                } else {
+                    self.status = "Simplify Path needs at least one selected path".into();
+                }
+            }
+            Action::NestDialog => {
+                if self.ws.tab().editor.selection.is_empty() {
+                    self.status = ss_doc::EditError::EmptySelection.to_string();
+                } else {
+                    self.nest_dialog = true;
+                }
+            }
+            Action::FitTextToPath => match self.ws.tab().editor.fit_text_to_path_data() {
+                Ok((id, data, m)) => self.relayout_text(id, "Fit Text to Path", data, m, "Fitted the text to the path"),
+                Err(e) => self.status = e.to_string(),
+            },
+            Action::TextPathOptions { start_mm, vertical_mm, flip } => {
+                if let Some((id, mut data, m)) = self.selected_path_text()
+                    && let Some(p) = data.path.as_mut()
+                {
+                    p.start_offset_mm = start_mm;
+                    p.vertical_offset_mm = vertical_mm;
+                    p.flip = flip;
+                    self.relayout_text(id, "Text Path Options", data, m, "Updated the text on the path");
+                }
+            }
+            Action::ReleaseTextFromPath => match self.selected_path_text() {
+                Some((id, mut data, m)) => {
+                    data.path = None;
+                    self.relayout_text(id, "Release from Path", data, m, "Released the text from its path");
+                }
+                None => self.status = "Select a text object that sits on a path".into(),
+            },
+            Action::ClearGuides => {
+                let r = self.ws.tab_mut().editor.clear_guides();
+                self.report(r);
+            }
+            Action::SetUiScale(s) => self.set_ui_scale(ctx, s),
+            Action::StepUiScale(up) => {
+                let s = ss_config::step_ui_scale(self.settings.ui_scale(), up);
+                self.set_ui_scale(ctx, s);
+            }
+            Action::ResetUiScale => self.set_ui_scale(ctx, 1.0),
             Action::OffsetDialog => {
                 if self.ws.tab_mut().editor.selection.is_empty() {
                     self.status = ss_doc::EditError::EmptySelection.to_string();
@@ -716,15 +876,7 @@ impl StudioApp {
             return;
         }
         let designing = self.shell.mode == WorkMode::Design;
-        for (s, a) in shortcuts() {
-            // Sending is read-only: nothing on the mat can be deleted by a stray key.
-            if !designing && a == Action::Delete {
-                continue;
-            }
-            if ctx.input_mut(|i| i.consume_shortcut(&s)) {
-                actions.push(a);
-            }
-        }
+        actions.extend(shortcut_actions(ctx, designing));
         if !designing {
             return;
         }
@@ -754,6 +906,14 @@ impl StudioApp {
             .collect();
         let any = !self.ws.tab_mut().editor.selection.is_empty();
         let many = self.ws.tab_mut().editor.selection.len() >= 2;
+        let (has_path, fit_text, has_guides) = {
+            let ed = &self.ws.tab().editor;
+            (
+                ed.selected().iter().any(|o| matches!(o.kind, ObjectKind::Path { .. })),
+                ed.text_path_pair().is_some(),
+                !ed.doc.guides.is_empty(),
+            )
+        };
         let item = |ui: &mut egui::Ui, label: &str, a: Action, enabled: bool, actions: &mut Vec<Action>| {
             let mut b = egui::Button::new(label);
             if let Some(s) = sc.get(&format!("{a:?}")) {
@@ -818,14 +978,22 @@ impl StudioApp {
                 item(ui, "Make compound path (Ctrl+E)", Action::MakeCompound, many, actions);
                 item(ui, "Release compound path (Ctrl+Shift+E)", Action::ReleaseCompound, any, actions);
                 ui.separator();
-                item(ui, "Weld", Action::Weld, many, actions);
-                item(ui, "Subtract", Action::Subtract, many, actions);
-                item(ui, "Intersect", Action::Intersect, many, actions);
+                ui.menu_button("Modify", |ui| {
+                    item(ui, "Weld", Action::Weld, many, actions);
+                    item(ui, "Subtract", Action::Subtract, many, actions);
+                    item(ui, "Subtract All", Action::SubtractAll, many, actions);
+                    item(ui, "Intersect", Action::Intersect, many, actions);
+                    item(ui, "Crop", Action::Crop, many, actions);
+                    item(ui, "Divide", Action::Divide, many, actions);
+                });
                 item(ui, "Offset…", Action::OffsetDialog, any, actions);
+                item(ui, "Simplify Path…", Action::SimplifyDialog, has_path, actions);
+                item(ui, "Nest Selected on Mat…", Action::NestDialog, any, actions);
                 ui.separator();
                 item(ui, "Group by color", Action::GroupByColor, true, actions);
                 item(ui, "Edit text…", Action::EditText, self.ws.tab_mut().editor.selection.len() == 1, actions);
                 item(ui, "Convert text to path", Action::ConvertTextToPaths, any, actions);
+                item(ui, "Fit Text to Path", Action::FitTextToPath, fit_text, actions);
                 ui.separator();
                 item(ui, "Flip horizontally", Action::FlipH, any, actions);
                 item(ui, "Flip vertically", Action::FlipV, any, actions);
@@ -862,6 +1030,14 @@ impl StudioApp {
                 ui.separator();
                 let mut changed = ui.checkbox(&mut self.settings.show_grid, "Show grid").changed();
                 changed |= ui.checkbox(&mut self.settings.snap_to_grid, "Snap to grid").changed();
+                changed |= ui.checkbox(&mut self.settings.show_rulers, "Show rulers").changed();
+                changed |= ui.checkbox(&mut self.settings.show_guides, "Show guides").on_hover_text("Drag from a ruler to add a guide; drag it back or double-click it to remove it").changed();
+                changed |= ui
+                    .checkbox(&mut self.settings.smart_snapping, "Smart snapping")
+                    .on_hover_text("While moving, snap to guides, page edges and centers, and other objects; hold Alt to move freely")
+                    .changed();
+                item(ui, "Clear guides", Action::ClearGuides, has_guides, actions);
+                ui.separator();
                 ui.menu_button("Units", |ui| {
                     changed |= ui.radio_value(&mut self.settings.units, Units::Mm, "Millimeters").changed();
                     changed |= ui.radio_value(&mut self.settings.units, Units::Inch, "Inches").changed();
@@ -875,6 +1051,20 @@ impl StudioApp {
                         self.apply_theme(ui.ctx());
                         changed = true;
                     }
+                });
+                ui.menu_button("UI Scale", |ui| {
+                    let current = self.settings.ui_scale();
+                    for p in ss_config::UI_SCALE_PRESETS {
+                        let label = if (p - 1.0).abs() < 1e-3 { "100 % (Default)".to_string() } else { format!("{:.0} %", p * 100.0) };
+                        if ui.radio((current - p).abs() < 1e-3, label).clicked() {
+                            actions.push(Action::SetUiScale(p));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    item(ui, "Increase", Action::StepUiScale(true), current < ss_config::UI_SCALE_MAX - 1e-3, actions);
+                    item(ui, "Decrease", Action::StepUiScale(false), current > ss_config::UI_SCALE_MIN + 1e-3, actions);
+                    item(ui, "Reset", Action::ResetUiScale, (current - 1.0).abs() > 1e-3, actions);
                 });
                 if changed {
                     self.save_settings();
@@ -892,31 +1082,43 @@ impl StudioApp {
     }
 
     fn tab_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let mut picked = None;
-        egui::Sides::new().shrink_left().show(ui, |ui| self.document_tabs(ui, actions), |ui| {
-            // Right-to-left, so Send is added first to read "Design | Send".
-            for mode in WorkMode::ALL.into_iter().rev() {
-                let tip = match mode {
-                    WorkMode::Design => "Design: draw, trace and arrange on the mat",
-                    WorkMode::Send => "Send: choose cut settings and send the job to the cutter",
-                };
-                let label = egui::RichText::new(mode.label()).strong();
-                if ui.add(egui::Button::selectable(self.shell.mode == mode, label).min_size(egui::vec2(64.0, 24.0))).on_hover_text(tip).clicked() {
-                    picked = Some(mode);
-                }
-            }
-        });
-        if let Some(mode) = picked {
-            actions.push(Action::SetMode(mode));
-        }
+        tab_bar(ui, &self.ws, self.shell.mode, actions);
     }
+}
 
-    fn document_tabs(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        egui::ScrollArea::horizontal().id_salt("tab-scroll").auto_shrink([false, true]).show(ui, |ui| {
+/// Document tabs on the left (scrolling sideways when there are many) and the Design | Send switch
+/// on the right. Returns the visible rects of both, which never overlap.
+pub(crate) fn tab_bar(ui: &mut egui::Ui, ws: &Workspace, current: WorkMode, actions: &mut Vec<Action>) -> (egui::Rect, egui::Rect) {
+    let mut picked = None;
+    let (tabs, modes) = egui::Sides::new().shrink_left().show(ui, |ui| document_tabs(ui, ws, actions), |ui| {
+        // Right-to-left, so Send is added first to read "Design | Send".
+        for mode in WorkMode::ALL.into_iter().rev() {
+            let tip = match mode {
+                WorkMode::Design => "Design: draw, trace and arrange on the mat",
+                WorkMode::Send => "Send: choose cut settings and send the job to the cutter",
+            };
+            let label = egui::RichText::new(mode.label()).strong();
+            if ui.add(egui::Button::selectable(current == mode, label).min_size(egui::vec2(64.0, 24.0))).on_hover_text(tip).clicked() {
+                picked = Some(mode);
+            }
+        }
+        ui.min_rect()
+    });
+    if let Some(mode) = picked {
+        actions.push(Action::SetMode(mode));
+    }
+    (tabs, modes)
+}
+
+fn document_tabs(ui: &mut egui::Ui, ws: &Workspace, actions: &mut Vec<Action>) -> egui::Rect {
+    egui::ScrollArea::horizontal()
+        .id_salt("tab-scroll")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (i, t) in self.ws.tabs.iter().enumerate() {
+                for (i, t) in ws.tabs.iter().enumerate() {
                     let label = if t.is_dirty() { format!("{} •", t.name()) } else { t.name() };
-                    let r = ui.add(egui::Button::selectable(i == self.ws.active, label));
+                    let r = ui.add(egui::Button::selectable(i == ws.active, label));
                     let r = match t.path() {
                         Some(p) => r.on_hover_text(p.display().to_string()),
                         None => r,
@@ -936,8 +1138,43 @@ impl StudioApp {
                     actions.push(Action::NewMat);
                 }
             });
-        });
-    }
+        })
+        .inner_rect
+}
+
+/// The left rail of drawing tools. It scrolls when a large UI scale makes it taller than the window.
+pub(crate) fn tool_rail(ui: &mut egui::Ui, active: Tool, actions: &mut Vec<Action>) -> egui::Rect {
+    egui::Panel::left("tools").resizable(false).exact_size(46.0).show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("tool-rail")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for t in Tool::ALL {
+                        if t.starts_group() {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            ui.add_space(2.0);
+                        }
+                        let r = icons::icon_button(ui, egui::vec2(38.0, 34.0), active == t, true, |p, c, s, col| icons::paint_tool(p, c, s, t, col));
+                        let r = r.on_hover_ui(|ui| {
+                            ui.set_max_width(260.0);
+                            ui.strong(format!("{} ({:?})", t.label(), tool_key(t)));
+                            ui.weak(t.hint());
+                        });
+                        if r.clicked() {
+                            actions.push(Action::SetTool(t));
+                        }
+                    }
+                });
+            });
+    }).response.rect
+}
+
+impl StudioApp {
 
     /// The slim bar under the tabs: size, colors and quick actions for a selection, zoom and mat
     /// information otherwise.
@@ -951,31 +1188,6 @@ impl StudioApp {
         });
     }
 
-    /// The left rail of drawing tools.
-    fn tool_rail(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        egui::Panel::left("tools").resizable(false).exact_size(46.0).show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.vertical_centered(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for (i, t) in Tool::ALL.into_iter().enumerate() {
-                    if i == 2 || i == 8 {
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(2.0);
-                    }
-                    let r = icons::icon_button(ui, egui::vec2(38.0, 34.0), self.tool_state.active() == t, true, |p, c, s, col| icons::paint_tool(p, c, s, t, col));
-                    let r = r.on_hover_ui(|ui| {
-                        ui.set_max_width(260.0);
-                        ui.strong(format!("{} ({:?})", t.label(), tool_key(t)));
-                        ui.weak(t.hint());
-                    });
-                    if r.clicked() {
-                        actions.push(Action::SetTool(t));
-                    }
-                }
-            });
-        });
-    }
 
     /// The narrow icon strip on the right edge that opens one drawer at a time.
     fn right_dock(&mut self, ui: &mut egui::Ui) {
@@ -1034,7 +1246,7 @@ impl StudioApp {
                             }
                             self.trace.ui(ui, editor, layer, &mut self.canvas, &mut self.status);
                         }
-                        DockPanel::Replicate => panels::replicate(ui, editor, self.settings.units, &mut self.status),
+                        DockPanel::Replicate => panels::replicate(ui, editor, self.settings.units, &mut self.nest, &mut self.status),
                         DockPanel::Layers => panels::layers(ui, editor, active_layer),
                         DockPanel::ToolOptions => match tool {
                             Tool::EditPoints => self.canvas.edit_points_ui(ui, editor, &mut self.status),
@@ -1049,6 +1261,7 @@ impl StudioApp {
                                     ui.add(egui::DragValue::new(&mut self.canvas.eraser_radius_mm).range(0.2..=50.0).speed(0.1).suffix(" mm"));
                                 });
                             }
+                            Tool::RoundedRect | Tool::Polygon | Tool::StyleEyedropper => self.canvas.shape_options_ui(ui, tool, self.settings.units),
                             _ => {}
                         },
                     }
@@ -1129,6 +1342,8 @@ impl StudioApp {
                 }
             }
         }
+        self.simplify_dialog(ctx);
+        self.nest_dialog(ctx);
         self.text_dialog(ctx);
         self.export_dialogs(ctx);
         if self.about {
@@ -1141,6 +1356,80 @@ impl StudioApp {
             });
             if r.inner || r.should_close() {
                 self.about = false;
+            }
+        }
+    }
+
+    fn simplify_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dlg) = &mut self.simplify else { return };
+        let editor = &self.ws.tab().editor;
+        let bits = dlg.tolerance_mm.to_bits();
+        if dlg.preview.as_ref().is_none_or(|(b, sel, _)| *b != bits || *sel != editor.selection) {
+            dlg.preview = Some((bits, editor.selection.clone(), editor.simplify_preview(dlg.tolerance_mm)));
+        }
+        let counts = dlg.preview.as_ref().and_then(|p| p.2);
+        let mut done = None;
+        let modal = egui::Modal::new(egui::Id::unique("simplify")).show(ctx, |ui| {
+            ui.heading("Simplify Path");
+            ui.label("Removes redundant points; curves stay curves and the outline stays within the tolerance.");
+            panels::labeled_slider(ui, "Tolerance", egui::Slider::new(&mut dlg.tolerance_mm, 0.02..=5.0).logarithmic(true).suffix(" mm").fixed_decimals(2));
+            match counts {
+                Some((before, after)) => ui.strong(format!("Points: {before} → {after}")),
+                None => ui.weak("No paths selected"),
+            };
+            ui.horizontal(|ui| {
+                if ui.add_enabled(counts.is_some(), egui::Button::new("Apply")).clicked() {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && done.is_none() {
+            done = Some(false);
+        }
+        if let Some(ok) = done {
+            let tol = dlg.tolerance_mm;
+            self.simplify = None;
+            if ok {
+                self.canvas.simplify_tolerance_mm = tol;
+                self.status = match self.ws.tab_mut().editor.simplify_selected(tol) {
+                    Ok((before, after)) => format!("Simplified: {before} → {after} points"),
+                    Err(e) => e.to_string(),
+                };
+            }
+        }
+    }
+
+    fn nest_dialog(&mut self, ctx: &egui::Context) {
+        if !self.nest_dialog {
+            return;
+        }
+        let n = self.ws.tab().editor.selection.len();
+        let mut done = None;
+        let modal = egui::Modal::new(egui::Id::unique("nest")).show(ctx, |ui| {
+            ui.heading("Nest Selected on Mat");
+            ui.label(format!("Packs the {n} selected object(s) inside the cut border, clear of registration marks."));
+            panels::nest_controls(ui, &mut self.nest, self.settings.units);
+            ui.weak("Objects that do not fit are moved beside the mat.");
+            ui.horizontal(|ui| {
+                if ui.add_enabled(n > 0, egui::Button::new("Nest")).clicked() {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && done.is_none() {
+            done = Some(false);
+        }
+        if let Some(ok) = done {
+            self.nest_dialog = false;
+            if ok {
+                let r = self.ws.tab_mut().editor.nest_selected(self.nest.padding_mm, self.nest.allow_rotate);
+                self.status = panels::nest_report(r);
             }
         }
     }
@@ -1365,7 +1654,7 @@ impl eframe::App for StudioApp {
         let mut save_settings = false;
         if designing {
             self.quick_bar(ui, &mut actions);
-            self.tool_rail(ui, &mut actions);
+            tool_rail(ui, tool, &mut actions);
             self.right_dock(ui);
             save_settings = self.drawer(ui, &ctx, &mut actions);
             if self.trace.take_select_request() {
@@ -1496,5 +1785,109 @@ mod tests {
         assert!(load_image(&txt).is_err());
         assert!(load_image(&dir.join("missing.png")).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs one headless frame at `zoom` on a `w` × `h` point screen with synthetic `events`.
+    fn run_headless(ctx: &egui::Context, zoom: f32, w: f32, h: f32, events: Vec<egui::Event>, frame: u32, body: impl FnMut(&mut egui::Ui)) {
+        ctx.set_zoom_factor(zoom);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+            time: Some(f64::from(frame) * 0.1),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(raw, body);
+        out.drop_without_applying_deltas();
+    }
+
+    /// Presses `key` with `mods` on a fresh context and collects the actions it triggers.
+    fn shortcut_frame(mods: Modifiers, key: Key) -> Vec<Action> {
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let events = vec![
+            egui::Event::ModifiersChanged(mods),
+            egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods },
+        ];
+        run_headless(&ctx, 1.0, 800.0, 600.0, events, 0, |ui| actions = shortcut_actions(ui.ctx(), true));
+        actions
+    }
+
+    #[test]
+    fn ctrl_alt_shortcuts_drive_ui_scale_not_canvas_zoom() {
+        let ca = Modifiers::COMMAND | Modifiers::ALT;
+        let up = shortcut_frame(ca, Key::Equals);
+        assert!(up.contains(&Action::StepUiScale(true)), "Ctrl+Alt+= should step the UI scale up, got {up:?}");
+        assert!(!up.contains(&Action::ZoomIn), "Ctrl+Alt+= must not also zoom the canvas, got {up:?}");
+        let down = shortcut_frame(ca, Key::Minus);
+        assert!(down.contains(&Action::StepUiScale(false)), "Ctrl+Alt+- should step the UI scale down, got {down:?}");
+        assert!(!down.contains(&Action::ZoomOut), "Ctrl+Alt+- must not also zoom the canvas, got {down:?}");
+        let reset = shortcut_frame(ca, Key::Num0);
+        assert!(reset.contains(&Action::ResetUiScale), "Ctrl+Alt+0 should reset the UI scale, got {reset:?}");
+        assert!(!reset.contains(&Action::ZoomPage), "Ctrl+Alt+0 must not also zoom to the page, got {reset:?}");
+    }
+
+    #[test]
+    fn ctrl_shortcuts_still_zoom_the_canvas() {
+        let c = Modifiers::COMMAND;
+        assert_eq!(shortcut_frame(c, Key::Equals), vec![Action::ZoomIn]);
+        assert_eq!(shortcut_frame(c, Key::Minus), vec![Action::ZoomOut]);
+        assert_eq!(shortcut_frame(c, Key::Num0), vec![Action::ZoomPage]);
+    }
+
+    #[test]
+    fn ui_scale_presets_span_eighty_to_two_hundred_percent() {
+        assert_eq!(ss_config::UI_SCALE_PRESETS[0], 0.8);
+        assert_eq!(ss_config::UI_SCALE_PRESETS[ss_config::UI_SCALE_PRESETS.len() - 1], 2.0);
+        for p in ss_config::UI_SCALE_PRESETS {
+            assert!((ss_config::UI_SCALE_MIN..=ss_config::UI_SCALE_MAX).contains(&p), "preset {p} outside the clamp range");
+        }
+    }
+
+    #[test]
+    fn tab_bar_keeps_clear_of_design_send_at_every_ui_scale() {
+        let settings = Settings::default();
+        for zoom in [0.8_f32, 1.0, 1.5] {
+            // A 1280 px physical window holds this many points at `zoom`.
+            let w = 1280.0 / zoom;
+            let ctx = egui::Context::default();
+            let mut canvas = Canvas::default();
+            let mut ws = Workspace::new(Document::default(), &settings.default_media, settings.curve_tolerance_mm);
+            for _ in 0..12 {
+                ws.new_tab(&mut canvas, &settings.default_media);
+            }
+            let (mut tabs, mut modes) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            // Two frames so the horizontal scroll area settles at its final size.
+            for frame in 0..2 {
+                let mut actions = Vec::new();
+                run_headless(&ctx, zoom, w, 720.0, vec![], frame, |ui| {
+                    let (t, m) = tab_bar(ui, &ws, WorkMode::Design, &mut actions);
+                    tabs = t;
+                    modes = m;
+                });
+            }
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, 720.0));
+            // Point arithmetic at odd zoom factors lands within a fraction of a point of the edge.
+            let padded = screen.expand(0.51);
+            assert!(padded.contains_rect(tabs), "tabs spill off screen at {zoom}x: {tabs:?}");
+            assert!(padded.contains_rect(modes), "mode switch spills off screen at {zoom}x: {modes:?}");
+            assert!(tabs.right() <= modes.left() + 0.5, "tabs collide with Design|Send at {zoom}x: tabs={tabs:?} modes={modes:?}");
+            assert!((modes.right() - screen.right()).abs() < 12.0, "Design|Send is not anchored to the right edge at {zoom}x: {modes:?}");
+        }
+    }
+
+    #[test]
+    fn tool_rail_scrolls_inside_short_windows_at_large_ui_scale() {
+        let ctx = egui::Context::default();
+        let w = 1280.0 / 1.5;
+        let h = 480.0 / 1.5; // a physically short window, in points
+        let mut rail = egui::Rect::NOTHING;
+        for frame in 0..2 {
+            let mut actions = Vec::new();
+            run_headless(&ctx, 1.5, w, h, vec![], frame, |ui| rail = tool_rail(ui, Tool::Pen, &mut actions));
+        }
+        assert!(rail.is_positive(), "the tool rail did not paint");
+        assert!(rail.width() <= 47.0, "the tool rail must stay a 46 pt column, got {rail:?}");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+        assert!(screen.contains_rect(rail), "the tool rail must scroll, not overflow, at 150%: {rail:?} vs {screen:?}");
     }
 }

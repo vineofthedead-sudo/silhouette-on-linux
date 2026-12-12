@@ -7,6 +7,7 @@
 pub mod editor;
 pub mod history;
 pub mod model;
+mod modify;
 pub mod tools;
 mod vector_tools;
 

@@ -253,7 +253,7 @@ fn grid_cols(n: usize) -> usize {
 }
 
 fn layout_text(fonts: &FontLibrary, family: &str, text: &str, size_mm: f64) -> Result<(BezPath, Rect), TextError> {
-    let data = TextData { text: text.into(), font_family: family.into(), size_mm, bold: false, italic: false, letter_spacing_mm: 0.0, line_spacing: 1.0 };
+    let data = TextData { text: text.into(), font_family: family.into(), size_mm, bold: false, italic: false, letter_spacing_mm: 0.0, line_spacing: 1.0, path: None };
     let laid = fonts.layout(&data)?;
     let ink = laid.outlines.bounding_box();
     Ok((laid.outlines, ink))
@@ -333,7 +333,7 @@ pub fn build_sheet(doc: &Document, opts: &SheetOptions, fonts: &FontLibrary) -> 
     let page = ss_doc::Page { width_mm: sheet_w, height_mm: sheet_h, media: "custom".into(), margin_mm: 0.0, show_cut_border: false, registration: None };
     let layer = Layer::new("Dimension Sheet");
     let layer_id = layer.id;
-    let mut out = Document { page, layers: vec![layer], objects: Vec::new(), background: None };
+    let mut out = Document { page, layers: vec![layer], ..Document::default() };
     let mut items = Vec::new();
 
     // Rows are centered on the sheet; the row's used width is its last slot's right edge.
@@ -353,7 +353,7 @@ pub fn build_sheet(doc: &Document, opts: &SheetOptions, fonts: &FontLibrary) -> 
         let ty = slot_y + ink_bottom - p.label_ink.y1;
         let mut text = Object::text(
             layer_id,
-            TextData { text: p.label.clone(), font_family: opts.font_family.clone(), size_mm: size, bold: false, italic: false, letter_spacing_mm: 0.0, line_spacing: 1.0 },
+            TextData { text: p.label.clone(), font_family: opts.font_family.clone(), size_mm: size, bold: false, italic: false, letter_spacing_mm: 0.0, line_spacing: 1.0, path: None },
             p.label_path.clone(),
         );
         text.name = format!("Label {}", p.label);
