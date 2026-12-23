@@ -836,6 +836,20 @@ impl Page {
         Some(Self { width_mm: w, height_mm: h, media: name.to_string(), margin_mm: 6.35, show_cut_border: true, registration: None })
     }
 
+    /// Standard preset name matching `w`×`h` mm (within 0.5 mm), if any.
+    pub fn preset_name_for_size(w: f64, h: f64) -> Option<&'static str> {
+        ["letter", "a4", "a3", "legal", "8x12", "12x12", "12x24", "15x15", "24x24", "6x8"]
+            .into_iter()
+            .find(|&name| Self::preset(name).is_some_and(|p| (p.width_mm - w).abs() < 0.5 && (p.height_mm - h).abs() < 0.5))
+    }
+
+    /// Page preset matching `w`×`h` mm, or a custom page of that size.
+    pub fn for_size(w: f64, h: f64) -> Self {
+        Self::preset_name_for_size(w, h)
+            .and_then(Self::preset)
+            .unwrap_or(Self { width_mm: w, height_mm: h, media: "custom".into(), ..Self::default() })
+    }
+
     pub fn rect(&self) -> Rect {
         Rect::new(0.0, 0.0, self.width_mm, self.height_mm)
     }

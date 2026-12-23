@@ -74,7 +74,7 @@ impl<const N: usize> Draft<N> {
     pub(crate) fn field(&mut self, ui: &mut Ui, i: usize, speed: f64, suffix: &str, decimals: usize) {
         let r = ui.add(DragValue::new(&mut self.values[i]).speed(speed).suffix(suffix).fixed_decimals(decimals));
         self.active |= r.dragged() || r.has_focus();
-        self.commit |= r.drag_stopped() || r.lost_focus();
+        self.commit |= r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus());
     }
 
     /// Returns the values to commit, if an edit just finished.
@@ -515,12 +515,121 @@ pub fn layers(ui: &mut Ui, editor: &mut Editor, active: &mut LayerId) {
 }
 
 /// What the page panel changed.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PageChange {
-    /// The page size changed; the view should be refitted.
+    /// The page or mat size changed; the view should be refitted and repainted.
     pub page: bool,
+    /// Visual page properties changed (e.g. cut border, mat display); canvas should repaint.
+    pub dirty: bool,
     /// Settings changed and should be saved.
     pub settings: bool,
+}
+
+impl PageChange {
+    fn merge(&mut self, other: Self) {
+        self.page |= other.page;
+        self.dirty |= other.dirty;
+        self.settings |= other.settings;
+    }
+}
+
+fn commit_page(editor: &mut Editor, label: &str, p: Page) -> PageChange {
+    let prev = &editor.doc.page;
+    let size_changed = (p.width_mm, p.height_mm) != (prev.width_mm, prev.height_mm);
+    let dirty = p != *prev;
+    if dirty {
+        let _ = editor.apply(label, |d, _| {
+            d.page = p;
+            Ok(())
+        });
+    }
+    PageChange { page: size_changed, dirty, settings: false }
+}
+
+/// Switches the active cutting mat and updates the document's page dimensions to match (when not
+/// `CuttingMat::None`), preserving cut border, registration marks, and existing objects' world
+/// coordinates.
+pub fn apply_cutting_mat(editor: &mut Editor, mat: &mut CuttingMat, next: CuttingMat) -> PageChange {
+    let mat_changed = *mat != next;
+    *mat = next;
+    let mut change = PageChange { page: mat_changed, dirty: mat_changed, settings: false };
+    if let Some(key) = next.media_preset()
+        && let Some(mut p) = Page::preset(key)
+    {
+        let prev = &editor.doc.page;
+        p.margin_mm = prev.margin_mm;
+        p.show_cut_border = prev.show_cut_border;
+        p.registration = prev.registration;
+        change.merge(commit_page(editor, "Cutting Mat", p));
+    }
+    change
+}
+
+/// Applies a named media preset to the active document and syncs `mat` to match.
+pub fn apply_media_preset(editor: &mut Editor, mat: &mut CuttingMat, key: &str) -> PageChange {
+    let Some(mut p) = Page::preset(key) else { return PageChange::default() };
+    let prev = &editor.doc.page;
+    p.margin_mm = prev.margin_mm;
+    p.show_cut_border = prev.show_cut_border;
+    p.registration = prev.registration;
+    let new_mat = CuttingMat::for_page(&p);
+    let mat_changed = *mat != new_mat;
+    *mat = new_mat;
+    let mut change = commit_page(editor, "Media Size", p);
+    change.page |= mat_changed;
+    change.dirty |= mat_changed;
+    change
+}
+
+/// Updates the active document's custom page width, height, and cut border margin (in mm) and
+/// syncs `mat` when dimensions change.
+pub fn apply_page_size(editor: &mut Editor, mat: &mut CuttingMat, width_mm: f64, height_mm: f64, margin_mm: f64) -> PageChange {
+    let prev = editor.doc.page.clone();
+    let w = width_mm.clamp(10.0, 5000.0);
+    let h = height_mm.clamp(10.0, 50000.0);
+    let m = margin_mm.clamp(0.0, w.min(h) / 2.0);
+    if (w, h, m) == (prev.width_mm, prev.height_mm, prev.margin_mm) {
+        return PageChange::default();
+    }
+    let dims_changed = (w, h) != (prev.width_mm, prev.height_mm);
+    let media = if dims_changed {
+        Page::preset_name_for_size(w, h).unwrap_or("custom").into()
+    } else {
+        prev.media.clone()
+    };
+    let p = Page { width_mm: w, height_mm: h, margin_mm: m, media, ..prev };
+    let mut mat_changed = false;
+    if dims_changed {
+        let new_mat = CuttingMat::for_page(&p);
+        mat_changed = *mat != new_mat;
+        *mat = new_mat;
+    }
+    let mut change = commit_page(editor, "Page Size", p);
+    change.page |= mat_changed;
+    change.dirty |= mat_changed;
+    change
+}
+
+/// Flips the active document between portrait and landscape (no-op on square pages) and syncs
+/// `mat` to the resulting dimensions.
+pub fn apply_page_orientation(editor: &mut Editor, mat: &mut CuttingMat, landscape: bool) -> PageChange {
+    let mut p = editor.doc.page.clone();
+    if (p.width_mm - p.height_mm).abs() <= 1e-6 {
+        return PageChange::default();
+    }
+    let is_landscape = p.width_mm > p.height_mm;
+    if is_landscape == landscape {
+        return PageChange::default();
+    }
+    std::mem::swap(&mut p.width_mm, &mut p.height_mm);
+    p.media = Page::preset_name_for_size(p.width_mm, p.height_mm).unwrap_or("custom").into();
+    let new_mat = CuttingMat::for_page(&p);
+    let mat_changed = *mat != new_mat;
+    *mat = new_mat;
+    let mut change = commit_page(editor, "Page Orientation", p);
+    change.page |= mat_changed;
+    change.dirty |= mat_changed;
+    change
 }
 
 pub fn page(ui: &mut Ui, editor: &mut Editor, settings: &mut Settings, mat: &mut CuttingMat, actions: &mut Vec<Action>, status: &mut String) -> PageChange {
@@ -528,33 +637,40 @@ pub fn page(ui: &mut Ui, editor: &mut Editor, settings: &mut Settings, mat: &mut
     let (f, unit) = units(settings.units);
     let decimals = if settings.units == Units::Inch { 3 } else { 1 };
     let suffix = format!(" {unit}");
-    let page = editor.doc.page.clone();
-    let mut new_page: Option<(&str, Page)> = None;
+    let draft_id = ui.scope_id().with("page-size");
 
     ui.label("Cutting Mat");
+    let mut picked_mat = *mat;
     egui::ComboBox::from_id_salt("cutting-mat")
         .selected_text(mat.label())
         .show_ui(ui, |ui| {
             for m in CuttingMat::ALL {
-                ui.selectable_value(mat, m, m.label());
+                ui.selectable_value(&mut picked_mat, m, m.label());
             }
         })
         .response
-        .on_hover_text("Mat display is session-only; media size is independent.");
+        .on_hover_text("Selects the cutting mat and resizes the active page to match; existing objects keep their coordinates.");
+    if picked_mat != *mat {
+        change.merge(apply_cutting_mat(editor, mat, picked_mat));
+        ui.data_mut(|d| d.remove::<[f64; 3]>(draft_id));
+    }
+
     ui.heading("Media");
-    let label = MEDIA_PRESETS.iter().find(|(k, _)| page.media.eq_ignore_ascii_case(k)).map_or("Custom", |(_, l)| *l);
+    let label = MEDIA_PRESETS.iter().find(|(k, _)| editor.doc.page.media.eq_ignore_ascii_case(k)).map_or("Custom", |(_, l)| *l);
+    let mut picked_media: Option<&str> = None;
     egui::ComboBox::from_id_salt("media").selected_text(label).width(200.0).show_ui(ui, |ui| {
         for (key, l) in MEDIA_PRESETS {
-            if ui.selectable_label(page.media.eq_ignore_ascii_case(key), *l).clicked()
-                && let Some(mut p) = Page::preset(key)
-            {
-                p.margin_mm = page.margin_mm;
-                p.show_cut_border = page.show_cut_border;
-                p.registration = page.registration;
-                new_page = Some(("Media Size", p));
+            if ui.selectable_label(editor.doc.page.media.eq_ignore_ascii_case(key), *l).clicked() {
+                picked_media = Some(key);
             }
         }
     });
+    if let Some(key) = picked_media {
+        change.merge(apply_media_preset(editor, mat, key));
+        ui.data_mut(|d| d.remove::<[f64; 3]>(draft_id));
+    }
+
+    let page = editor.doc.page.clone();
     let mut draft = Draft::new(ui, "page-size", [page.width_mm * f, page.height_mm * f, page.margin_mm * f]);
     egui::Grid::new("page-size").num_columns(2).spacing([6.0, 4.0]).show(ui, |ui| {
         ui.label("Width");
@@ -568,38 +684,26 @@ pub fn page(ui: &mut Ui, editor: &mut Editor, settings: &mut Settings, mat: &mut
         ui.end_row();
     });
     if let Some(v) = draft.finish(ui) {
-        let w = (v[0] / f).clamp(10.0, 5000.0);
-        let h = (v[1] / f).clamp(10.0, 50000.0);
-        let m = (v[2] / f).clamp(0.0, w.min(h) / 2.0);
-        if (w, h, m) != (page.width_mm, page.height_mm, page.margin_mm) {
-            let media = if (w, h) == (page.width_mm, page.height_mm) { page.media.clone() } else { "custom".into() };
-            new_page = Some(("Page Size", Page { width_mm: w, height_mm: h, margin_mm: m, media, ..page.clone() }));
-        }
+        change.merge(apply_page_size(editor, mat, v[0] / f, v[1] / f, v[2] / f));
     }
-    let is_landscape = page.width_mm > page.height_mm;
+
+    let is_landscape = editor.doc.page.width_mm > editor.doc.page.height_mm;
+    let is_square = (editor.doc.page.width_mm - editor.doc.page.height_mm).abs() <= 1e-6;
     ui.horizontal(|ui| {
         ui.label("Orientation");
-        if ui.selectable_label(!is_landscape, "Portrait").clicked() && is_landscape {
-            let mut p = page.clone();
-            std::mem::swap(&mut p.width_mm, &mut p.height_mm);
-            new_page = Some(("Page Orientation", p));
+        if ui.add_enabled(!is_square, egui::Button::selectable(!is_landscape, "Portrait")).clicked() && is_landscape {
+            change.merge(apply_page_orientation(editor, mat, false));
+            ui.data_mut(|d| d.remove::<[f64; 3]>(draft_id));
         }
-        if ui.selectable_label(is_landscape, "Landscape").clicked() && !is_landscape {
-            let mut p = page.clone();
-            std::mem::swap(&mut p.width_mm, &mut p.height_mm);
-            new_page = Some(("Page Orientation", p));
+        if ui.add_enabled(!is_square, egui::Button::selectable(is_landscape, "Landscape")).clicked() && !is_landscape {
+            change.merge(apply_page_orientation(editor, mat, true));
+            ui.data_mut(|d| d.remove::<[f64; 3]>(draft_id));
         }
     });
-    let mut border = page.show_cut_border;
+    let mut border = editor.doc.page.show_cut_border;
     if ui.checkbox(&mut border, "Show cut border").changed() {
-        new_page = Some(("Cut Border", Page { show_cut_border: border, ..page.clone() }));
-    }
-    if let Some((label, p)) = new_page {
-        change.page = (p.width_mm, p.height_mm) != (page.width_mm, page.height_mm);
-        let _ = editor.apply(label, |d, _| {
-            d.page = p;
-            Ok(())
-        });
+        let p = Page { show_cut_border: border, ..editor.doc.page.clone() };
+        change.merge(commit_page(editor, "Cut Border", p));
     }
     let is_default = settings.default_media.eq_ignore_ascii_case(&editor.doc.page.media);
     if ui
@@ -777,5 +881,97 @@ pub fn replicate(ui: &mut Ui, editor: &mut Editor, unit: Units, nest: &mut NestO
         .clicked()
     {
         *status = nest_report(editor.nest_selected(nest.padding_mm, nest.allow_rotate));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ss_doc::{CuttingMat, Document, Editor, Object};
+    use ss_geom::{Rect, Shape};
+
+    use super::*;
+
+    fn editor_with_box() -> Editor {
+        let mut ed = Editor::new(Document::default());
+        let layer = ed.doc.default_layer();
+        ed.add(Object::path("Box", layer, Rect::new(40.0, 50.0, 90.0, 110.0).to_path(0.0)));
+        ed
+    }
+
+    #[test]
+    fn cutting_mat_presets_resize_active_page_and_keep_object_coords() {
+        let mut ed = editor_with_box();
+        let before = ed.doc.objects[0].bounds().unwrap();
+        let mut mat = CuttingMat::Cameo12;
+
+        let c = apply_cutting_mat(&mut ed, &mut mat, CuttingMat::Cameo24);
+        assert!(c.page && c.dirty);
+        assert_eq!(mat, CuttingMat::Cameo24);
+        assert_eq!(ed.doc.page.media, "12x24");
+        assert!((ed.doc.page.width_mm - 304.8).abs() < 1e-6);
+        assert!((ed.doc.page.height_mm - 609.6).abs() < 1e-6);
+        assert_eq!(ed.doc.objects[0].bounds().unwrap(), before, "objects keep world coordinates");
+
+        let c = apply_cutting_mat(&mut ed, &mut mat, CuttingMat::Portrait);
+        assert!(c.page && c.dirty);
+        assert_eq!(mat, CuttingMat::Portrait);
+        assert_eq!(ed.doc.page.media, "8x12");
+        assert!((ed.doc.page.width_mm - 203.2).abs() < 1e-6);
+        assert!((ed.doc.page.height_mm - 304.8).abs() < 1e-6);
+
+        // Switching to None hides the mat backing without erasing the page size.
+        let c = apply_cutting_mat(&mut ed, &mut mat, CuttingMat::None);
+        assert!(c.page && c.dirty);
+        assert_eq!(mat, CuttingMat::None);
+        assert!((ed.doc.page.width_mm - 203.2).abs() < 1e-6);
+        assert_eq!(ed.doc.objects[0].bounds().unwrap(), before);
+    }
+
+    #[test]
+    fn media_custom_size_and_orientation_sync_page_and_mat() {
+        let mut ed = Editor::new(Document::default());
+        let mut mat = CuttingMat::Cameo12;
+
+        // Custom 12x6 in (304.8 x 152.4 mm) clears the 12x12 mat preset so status readout agrees.
+        let c = apply_page_size(&mut ed, &mut mat, 304.8, 152.4, 5.0);
+        assert!(c.page && c.dirty);
+        assert_eq!(ed.doc.page.media, "custom");
+        assert_eq!(mat, CuttingMat::None);
+        assert!((ed.doc.page.margin_mm - 5.0).abs() < 1e-6);
+
+        // Flipping landscape 304.8 x 152.4 to portrait swaps dimensions.
+        let c = apply_page_orientation(&mut ed, &mut mat, false);
+        assert!(c.page && c.dirty);
+        assert!((ed.doc.page.width_mm - 152.4).abs() < 1e-6);
+        assert!((ed.doc.page.height_mm - 304.8).abs() < 1e-6);
+        assert_eq!(mat, CuttingMat::None);
+
+        // Selecting Media 12x24 syncs mat to Cameo24; flipping to landscape (24x12) clears Cameo24;
+        // flipping back to portrait restores both "12x24" and Cameo24.
+        let c = apply_media_preset(&mut ed, &mut mat, "12x24");
+        assert!(c.page && c.dirty);
+        assert_eq!(mat, CuttingMat::Cameo24);
+        assert_eq!(ed.doc.page.media, "12x24");
+
+        let c = apply_page_orientation(&mut ed, &mut mat, true);
+        assert!(c.page && c.dirty);
+        assert!((ed.doc.page.width_mm - 609.6).abs() < 1e-6);
+        assert!((ed.doc.page.height_mm - 304.8).abs() < 1e-6);
+        assert_eq!(mat, CuttingMat::None);
+
+        let c = apply_page_orientation(&mut ed, &mut mat, false);
+        assert!(c.page && c.dirty);
+        assert_eq!(ed.doc.page.media, "12x24");
+        assert_eq!(mat, CuttingMat::Cameo24);
+
+        // Typing exact 12x12 dimensions recognizes the 12x12 preset and Cameo12 mat.
+        let c = apply_page_size(&mut ed, &mut mat, 304.8, 304.8, 6.35);
+        assert!(c.page && c.dirty);
+        assert_eq!(ed.doc.page.media, "12x12");
+        assert_eq!(mat, CuttingMat::Cameo12);
+
+        // Orientation toggle on a square page is a no-op.
+        let c = apply_page_orientation(&mut ed, &mut mat, true);
+        assert_eq!(c, PageChange::default());
     }
 }

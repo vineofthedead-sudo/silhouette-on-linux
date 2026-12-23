@@ -37,12 +37,7 @@ pub fn import(data: &[u8], opts: &SvgImportOptions) -> Result<Document, SvgError
     let tree = usvg::Tree::from_data(data, &o)?;
     let mut doc = Document::default();
     let size = tree.size();
-    doc.page = Page {
-        width_mm: f64::from(size.width()) * MM_PER_PX,
-        height_mm: f64::from(size.height()) * MM_PER_PX,
-        media: "custom".into(),
-        ..Page::default()
-    };
+    doc.page = Page::for_size(f64::from(size.width()) * MM_PER_PX, f64::from(size.height()) * MM_PER_PX);
     let layer = doc.default_layer();
     collect(tree.root(), layer, &mut doc.objects);
     if let Some(i) = doc.objects.iter().position(|o| o.name == BACKGROUND_ID && matches!(o.kind, ss_doc::ObjectKind::Image(_))) {

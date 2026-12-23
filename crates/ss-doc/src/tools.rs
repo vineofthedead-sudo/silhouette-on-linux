@@ -205,6 +205,29 @@ impl CuttingMat {
             Self::Portrait => Some((203.2, 304.8)),
         }
     }
+
+    /// Matching `Page::preset` key for this cutting mat, if any.
+    pub fn media_preset(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Cameo12 => Some("12x12"),
+            Self::Cameo24 => Some("12x24"),
+            Self::Portrait => Some("8x12"),
+        }
+    }
+
+    /// Cutting mat whose physical dimensions match `w`×`h` mm (within 1 mm), else `None`.
+    pub fn for_size_mm(w: f64, h: f64) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.size_mm().is_some_and(|(mw, mh)| (mw - w).abs() < 1.0 && (mh - h).abs() < 1.0))
+            .unwrap_or(Self::None)
+    }
+
+    /// Cutting mat matching `page`'s dimensions, or `None` for non-mat/custom sizes.
+    pub fn for_page(page: &crate::Page) -> Self {
+        Self::for_size_mm(page.width_mm, page.height_mm)
+    }
 }
 
 #[cfg(test)]

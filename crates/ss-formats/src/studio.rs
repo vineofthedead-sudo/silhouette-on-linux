@@ -909,12 +909,7 @@ pub fn parse(data: &[u8]) -> Result<StudioFile, StudioError> {
 
 /// Page preset matching `w`×`h` mm, or a custom page of that size.
 pub fn page_for_size(w: f64, h: f64) -> ss_doc::Page {
-    use ss_doc::Page;
-    ["letter", "a4", "a3", "legal", "8x12", "12x12", "12x24", "15x15", "24x24", "6x8"]
-        .into_iter()
-        .filter_map(Page::preset)
-        .find(|p| (p.width_mm - w).abs() < 0.5 && (p.height_mm - h).abs() < 0.5)
-        .unwrap_or(Page { width_mm: w, height_mm: h, media: "custom".into(), ..Page::default() })
+    ss_doc::Page::for_size(w, h)
 }
 
 fn straight_points(subs: &[StudioSubpath]) -> Option<Vec<Point>> {

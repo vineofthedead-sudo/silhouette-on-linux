@@ -240,12 +240,15 @@ impl StudioApp {
             None => Settings::default(),
         };
         let doc = Document { page: Page::preset(&settings.default_media).unwrap_or_default(), ..Document::default() };
+        let ws = Workspace::new(doc, &settings.default_media, settings.curve_tolerance_mm);
+        let mut canvas = Canvas::default();
+        canvas.mat = ws.tab().mat;
         let mut app = Self {
             paths,
-            ws: Workspace::new(doc, &settings.default_media, settings.curve_tolerance_mm),
+            ws,
             last_active: 1,
             settings,
-            canvas: Canvas::default(),
+            canvas,
             tool_state: ToolState::default(),
             send: MockSendPanel::default(),
             trace: TracePanel::default(),
@@ -638,14 +641,38 @@ impl StudioApp {
                 self.report(r);
             }
             Action::Quit => self.begin_quit(ctx),
-            Action::Undo => match self.ws.tab_mut().editor.undo() {
-                Some(l) => self.status = format!("Undid {l}"),
-                None => self.status = "Nothing to undo".into(),
-            },
-            Action::Redo => match self.ws.tab_mut().editor.redo() {
-                Some(l) => self.status = format!("Redid {l}"),
-                None => self.status = "Nothing to redo".into(),
-            },
+            Action::Undo => {
+                let prev = (self.ws.tab().editor.doc.page.width_mm, self.ws.tab().editor.doc.page.height_mm);
+                match self.ws.tab_mut().editor.undo() {
+                    Some(l) => {
+                        self.status = format!("Undid {l}");
+                        let page = self.ws.tab().editor.doc.page.clone();
+                        if (page.width_mm, page.height_mm) != prev {
+                            self.canvas.mat = ss_doc::CuttingMat::for_page(&page);
+                            self.ws.tab_mut().mat = self.canvas.mat;
+                            self.canvas.fit_to(self.canvas.fit_rect(page.rect()));
+                            ctx.request_repaint();
+                        }
+                    }
+                    None => self.status = "Nothing to undo".into(),
+                }
+            }
+            Action::Redo => {
+                let prev = (self.ws.tab().editor.doc.page.width_mm, self.ws.tab().editor.doc.page.height_mm);
+                match self.ws.tab_mut().editor.redo() {
+                    Some(l) => {
+                        self.status = format!("Redid {l}");
+                        let page = self.ws.tab().editor.doc.page.clone();
+                        if (page.width_mm, page.height_mm) != prev {
+                            self.canvas.mat = ss_doc::CuttingMat::for_page(&page);
+                            self.ws.tab_mut().mat = self.canvas.mat;
+                            self.canvas.fit_to(self.canvas.fit_rect(page.rect()));
+                            ctx.request_repaint();
+                        }
+                    }
+                    None => self.status = "Nothing to redo".into(),
+                }
+            }
             Action::Copy | Action::Cut => {
                 let n = self.ws.copy_selection();
                 if n == 0 {
@@ -1226,14 +1253,18 @@ impl StudioApp {
         if let Some(panel) = self.shell.active_panel {
             let close = show_drawer(ui, panel.label(), |ui| {
                 {
-                    let DocumentTab { editor, active_layer, .. } = self.ws.tab_mut();
+                    let DocumentTab { editor, active_layer, mat: tab_mat, .. } = self.ws.tab_mut();
                     let layer = *active_layer;
                     match panel {
                         DockPanel::PageSetup => {
                             let change = panels::page(ui, editor, &mut self.settings, &mut self.canvas.mat, actions, &mut self.status);
+                            *tab_mat = self.canvas.mat;
                             save_settings |= change.settings;
                             if change.page {
                                 self.canvas.fit_to(self.canvas.fit_rect(editor.doc.page.rect()));
+                            }
+                            if change.page || change.dirty {
+                                ctx.request_repaint();
                             }
                         }
                         DockPanel::Properties => {

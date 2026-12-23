@@ -102,12 +102,15 @@ mode, and double-clicking again returns to Select.
 - **Compound paths**: `Make Compound Path` (`Ctrl+E`) merges 2+ selected paths into one even-odd path (first object's style and layer); `Release Compound Path` (`Ctrl+Shift+E`) splits a multi-piece path into one object per subpath on the same layer with the same style, as one undo step. Both are in the Object menu, the canvas right-click menu and the Properties panel. With Edit Points, deleting any point of a three-point hole (or a two-point line) in a compound path now removes that whole subpath instead of failing. Picking inside a hole no longer selects the compound path.
 - **Clipboard and SVG layers**: Cut / Copy / Paste use a workspace-wide clipboard, so a design copied in one tab pastes into another with its geometry, fill, stroke, stroke width, cut action and layer; the layer is matched in the target by id, then by name, and created when missing (one undo step). SVG export now walks the stacking order and writes each run of same-layer objects as `<g id="Layer name">` with explicit `fill` / `stroke` / `stroke-width` on every path (group children keep their own paints); objects whose layer no longer exists go into `Unassigned Layer`, and objects off the mat are still written.
 - **Document tabs**: the tab bar sits above the canvas with the file name, `•` when unsaved, `×` to close and `+` / `Ctrl+T` for a 12 × 12 in mat (`Ctrl+N` uses the default media; `Ctrl+W` closes). Each tab keeps its own `Editor`, source/project path, active layer, mat and pan/zoom. Opened files go into a new tab, or replace a blank unmodified `Untitled` tab, and re-opening an open file just switches to it. Imported formats keep their filename stem as the default `Save` / `Export` name. Closing a dirty tab, or the window with unsaved tabs, asks "Save changes to '<name>' before closing?" with `Save`, `Don't Save` and `Cancel` (one prompt per dirty tab when quitting).
-- **Page Setup**: cutting mat selection (None, Cameo 12 × 12, Cameo 12 × 24,
-  Portrait 8 × 12, Cameo Plus 15 × 15, Cameo Pro 24 × 24, Curio 8.5 × 6, Curio 8.5 × 12;
-  session-only display that does not alter media size), media size presets,
-  custom width/height/border fields, Portrait / Landscape orientation toggles,
-  cut border display, grid visibility and snap controls, Print & Cut registration
-  marks (inset, length, thickness, square) and background image controls.
+- **Page Setup**: cutting mat selection (`None`, `Cameo 12 × 12`, `Cameo 12 × 24`,
+  `Portrait 8 × 12`; selecting a cutting mat immediately resizes the active page,
+  cut border and grid while keeping existing objects' world coordinates intact,
+  and opening `.scut*`/`.ecal`/`.studio3`/`.svg`/`.dxf` files syncs the tab's mat
+  preset with imported page dimensions so the Quick-Access bar and canvas agree),
+  media size presets, custom width/height/border fields, Portrait / Landscape
+  orientation toggles, cut border display, grid visibility and snap controls,
+  Print & Cut registration marks (inset, length, thickness, square) and
+  background image controls.
 - **Send (Virtual Cutter, Tool Path Preview & `.gpgl` Export)**: 3-step wizard workflow (Material (1) → Action (2) → Send (3)) wired to `ss_gpgl::JobSettings` and `ss_gpgl::encode_stages`:
   - **Material (1)**: Material type dropdown (Cardstock default), user-defined
     material creation ("Add new material type"), and forward navigation.

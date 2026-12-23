@@ -30,9 +30,10 @@ pub struct DocumentTab {
 
 impl DocumentTab {
     fn new(id: TabId, doc: Document, tolerance: f64) -> Self {
+        let mat = CuttingMat::for_page(&doc.page);
         let mut editor = Editor::new(doc);
         editor.tolerance = tolerance;
-        Self { id, active_layer: editor.doc.default_layer(), editor, source: None, project: None, viewport: None, mat: CuttingMat::default() }
+        Self { id, active_layer: editor.doc.default_layer(), editor, source: None, project: None, viewport: None, mat }
     }
 
     /// The file that names this tab: the project once saved, else the original source.
@@ -262,8 +263,7 @@ impl Workspace {
     pub fn open_document(&mut self, canvas: &mut Canvas, doc: Document, source: PathBuf, project: Option<PathBuf>) -> usize {
         let idx = if self.tab().is_pristine() {
             let id = self.tab().id;
-            let mut fresh = DocumentTab::new(id, doc, self.tolerance);
-            fresh.mat = canvas.mat;
+            let fresh = DocumentTab::new(id, doc, self.tolerance);
             self.tabs[self.active] = fresh;
             self.enter(canvas);
             self.active
@@ -533,5 +533,29 @@ mod tests {
         w.cancel_pending();
         assert_eq!(w.tabs.len(), 1);
         assert!(w.tab().is_dirty());
+    }
+
+    #[test]
+    fn opening_imported_documents_syncs_mat_to_page_dimensions() {
+        let (mut w, mut c) = ws();
+        assert_eq!(w.tab().mat, CuttingMat::Cameo12);
+        assert_eq!(c.mat, CuttingMat::Cameo12);
+
+        // Custom 12x6 in (.scut2 style): replaces pristine Untitled and clears Cameo 12x12 mat.
+        let doc_12x6 = Document { page: Page::for_size(304.8, 152.4), ..Document::default() };
+        w.open_document(&mut c, doc_12x6, PathBuf::from("/tmp/beer.scut2"), None);
+        assert_eq!(w.tab().editor.doc.page.media, "custom");
+        assert_eq!(w.tab().mat, CuttingMat::None);
+        assert_eq!(c.mat, CuttingMat::None);
+
+        // Standard 12x24 in: opens in a new tab with Cameo24 mat.
+        let doc_12x24 = Document { page: Page::preset("12x24").unwrap(), ..Document::default() };
+        w.open_document(&mut c, doc_12x24, PathBuf::from("/tmp/long.studio3"), None);
+        assert_eq!(w.tab().mat, CuttingMat::Cameo24);
+        assert_eq!(c.mat, CuttingMat::Cameo24);
+
+        // Switching back to the 12x6 tab restores CuttingMat::None.
+        w.switch_to(&mut c, 0);
+        assert_eq!(c.mat, CuttingMat::None);
     }
 }
