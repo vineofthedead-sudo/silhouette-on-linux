@@ -25,9 +25,10 @@
 //! * Colors (`fill_color`, `stroke_color`, layer `color`) are 24-bit Windows `COLORREF` integers, `0xBBGGRR`.
 //!   In real files `fill_color="6864890"` is the `#FABF68` of the matching SVG export, and the default
 //!   first layer color `221` is red.
-//! * Lengths: a shape's `base_unit` is its units per inch (`mm = v · 25.4 / base_unit`). Without one, a
-//!   document with `mat_wu` uses `mat_wu` ÷ mat width in inches (1000 for eCAL mils) and a plain SCAL 2
-//!   document 72.
+//! * Lengths: a document with `mat_wu` has `mat_wu` ÷ mat width in inches units per inch (1000 for
+//!   eCAL mils) and a shape's `base_unit`, when given, overrides that (`mm = v · 25.4 / base_unit`).
+//!   A SCAL 2 document without `mat_wu` is 96 units per inch throughout; there `base_unit="72"` is
+//!   ignored, because real files (`cow.scut`, `1 Dad Beer.scut2`) only fit their mat at 96.
 //!
 //! Some commercial libraries ship cut files whose `<pt>` values do not describe the shape: they disagree
 //! with the file's own declared path bounds. Those points are not decoded. [`import`] reports
@@ -44,8 +45,10 @@ use ss_geom::{Affine, BezPath, Point};
 pub const EXTENSIONS: &[&str] = &["scut", "scut2", "scut3", "scut4", "scut5", "scut6", "ecal"];
 
 const MM_PER_IN: f64 = 25.4;
-/// Units per inch of a SCAL 2 document that gives none.
-const DEFAULT_UNITS_PER_INCH: f64 = 72.0;
+/// Units per inch of a document that gives no `mat_wu` (SCAL 2). Measured on real files: the
+/// 12 in mat of `cow.scut` is 1152 units across, and its shapes (including `shape_svg` ones that
+/// say `base_unit="72"`) fill it only at 96 units per inch.
+const DEFAULT_UNITS_PER_INCH: f64 = 96.0;
 /// Gap between imported pages, mm.
 const PAGE_GAP_MM: f64 = 10.0;
 const MAX_DEPTH: usize = 256;
@@ -104,8 +107,8 @@ pub fn import_with(data: &[u8], opts: &ImportOptions) -> Result<Document, ScutEr
     let root = parse_tree(&text)?;
     let scut = root.find("sure_cuts_alot").ok_or(ScutError::NotScut)?;
     let section = scut.child("scal2_data").or_else(|| scut.child("scal_data")).unwrap_or(scut);
-    let (page_w, page_h, doc_k) = page_setup(section);
-    let mut ctx = Ctx { doc_k, ..Ctx::default() };
+    let (page_w, page_h, doc_k, honor_base_unit) = page_setup(section);
+    let mut ctx = Ctx { doc_k, honor_base_unit, ..Ctx::default() };
 
     let mut doc = Document { page: crate::studio::page_for_size(page_w, page_h), ..Document::default() };
     let pages: Vec<&Node> = section.child("pages").map_or_else(Vec::new, |p| p.named("page").collect());
@@ -389,14 +392,16 @@ fn parse_tree(s: &str) -> Result<Node<'_>, ScutError> {
 
 #[derive(Default)]
 struct Ctx {
+    /// Whether a shape's `base_unit` overrides the document scale (only with an explicit `mat_wu`).
+    honor_base_unit: bool,
     /// Millimeters per native unit for shapes without `base_unit`.
     doc_k: f64,
     bounds_checked: usize,
     bounds_bad: usize,
 }
 
-/// Page width and height in mm, and mm per native unit.
-fn page_setup(section: &Node) -> (f64, f64, f64) {
+/// Page width and height in mm, mm per native unit, and whether `mat_wu` fixed the scale.
+fn page_setup(section: &Node) -> (f64, f64, f64, bool) {
     let mm_per_unit = match section.attr("mat_units").map(|u| u.trim().to_ascii_lowercase()).as_deref() {
         Some("mm") => 1.0,
         Some("cm") => 10.0,
@@ -412,9 +417,9 @@ fn page_setup(section: &Node) -> (f64, f64, f64) {
     let mat_h_mm = mat_h.map(|h| h * mm_per_unit);
     let valid = |v: f64| v.is_finite() && v > 0.0;
 
-    let upi = match (section.num("mat_wu"), mat_w_mm) {
-        (Some(wu), Some(w)) if valid(wu) && valid(w) => wu / (w / MM_PER_IN),
-        _ => DEFAULT_UNITS_PER_INCH,
+    let (upi, explicit) = match (section.num("mat_wu"), mat_w_mm) {
+        (Some(wu), Some(w)) if valid(wu) && valid(w) => (wu / (w / MM_PER_IN), true),
+        _ => (DEFAULT_UNITS_PER_INCH, false),
     };
     let k = MM_PER_IN / upi;
     let page = |wu: &str, hu: &str| Some((section.num(wu).filter(|v| valid(*v))? * k, section.num(hu).filter(|v| valid(*v))? * k));
@@ -426,7 +431,7 @@ fn page_setup(section: &Node) -> (f64, f64, f64) {
     .or(mat_w_mm.zip(mat_h_mm))
     .filter(|&(w, h)| valid(w) && valid(h))
     .unwrap_or((12.0 * MM_PER_IN, 12.0 * MM_PER_IN));
-    (w, h, k)
+    (w, h, k, explicit)
 }
 
 /// `COLORREF` (`0xBBGGRR`) to color.
@@ -600,7 +605,8 @@ fn near(a: Pt, b: Pt) -> bool {
 }
 
 fn shape_object(node: &Node, ctx: &mut Ctx, layer: LayerId) -> Option<Object> {
-    let k = node.num("base_unit").filter(|b| *b > 0.0).map_or(ctx.doc_k, |b| MM_PER_IN / b);
+    let base = node.num("base_unit").filter(|b| *b > 0.0).filter(|_| ctx.honor_base_unit);
+    let k = base.map_or(ctx.doc_k, |b| MM_PER_IN / b);
     let outlines = node.child("outlines")?;
     let (style, cut) = style_of(node);
     let mut path = BezPath::new();
@@ -710,7 +716,8 @@ mod tests {
     }
 
     /// SCAL 2 as written by the real application: unclosed-style `<xml>` wrapper, `scal_data`
-    /// with a 12x12 in mat, and a `shape_svg` in 72 units per inch.
+    /// with a 12x12 in mat, and a `shape_svg` that says `base_unit="72"` but sits in a 96 units per
+    /// inch document.
     fn scal2() -> String {
         format!(
             r#"<xml version="1.0">
@@ -723,13 +730,13 @@ mod tests {
 <layer id="1" stype="shape" name="Cut" color="221" selected="false" visible="true" locked="false" expanded="false" >
 <objects>
 <shape_svg  id="5" name="box" fill_color="6864890" style="normal" visible="true" locked="false" base_unit="72" >
-<transform a="1" b="0" c="0" d="0" e="1" f="0" g="72" h="144" i="1" />
+<transform a="1" b="0" c="0" d="0" e="1" f="0" g="96" h="192" i="1" />
 <outlines emw="1" emh="1" emx="26007" >
-<path i="1" t="u" s="5" xmin="0" xmax="72" ymin="0" ymax="144" >
+<path i="1" t="u" s="5" xmin="0" xmax="96" ymin="0" ymax="192" >
 <pt i="1" x="0" y="0" t="l" />
-<pt i="2" x="72" y="0" t="l" />
-<pt i="3" x="72" y="144" t="l" />
-<pt i="4" x="0" y="144" t="l" />
+<pt i="2" x="96" y="0" t="l" />
+<pt i="3" x="96" y="192" t="l" />
+<pt i="4" x="0" y="192" t="l" />
 <pt i="5" x="0" y="0" t="l" />
 </path>
 </outlines>
@@ -844,7 +851,7 @@ mod tests {
         assert_eq!(doc.objects.len(), 1);
         let o = &doc.objects[0];
         assert_eq!(o.name, "box");
-        // 72 x 144 units at 72 per inch is 1 x 2 in, moved by 1 in right and 2 in down.
+        // 96 x 192 units at 96 per inch is 1 x 2 in, moved by 1 in right and 2 in down.
         let b = bounds(o);
         assert!(close(b[0], MM) && close(b[1], 2.0 * MM) && close(b[2], 2.0 * MM) && close(b[3], 4.0 * MM), "{b:?}");
         // 6864890 is the #FABF68 of the same shape in the matching SVG export (0xBBGGRR).
@@ -921,7 +928,7 @@ mod tests {
 </shape_svg></objects></layer></layers></page></pages></scal_data></sure_cuts_alot>"#;
         let doc = import(xml.as_bytes()).unwrap();
         let o = &doc.objects[0];
-        let k = MM / 72.0;
+        let k = MM / 96.0;
         // (72, 0) -> (a*72 + g, b*72 + h); (0, 72) -> (d*72 + g, e*72 + h).
         let moved = o.transform * Point::new(72.0 * k, 0.0);
         assert!(close(moved.x, (2.0 * 72.0 + 10.0) * k) && close(moved.y, (0.5 * 72.0 + 20.0) * k), "{moved:?}");
@@ -929,6 +936,34 @@ mod tests {
         assert!(close(moved.x, (0.25 * 72.0 + 10.0) * k) && close(moved.y, (3.0 * 72.0 + 20.0) * k), "{moved:?}");
     }
 
+    #[test]
+    fn scal2_without_mat_wu_is_96_units_per_inch_whatever_base_unit_says() {
+        // Numbers from the real `cow.scut` (version 2.5, 12x12 mat): a unit square scaled by
+        // 3.41143 and moved to x = 857.3 ends at 1102.92 units, which is 11.49 in at 96 per inch.
+        let xml = r#"<xml version="1.0"><sure_cuts_alot version_major="2" version_minor="5"><scal_data mat_size="12x12" mat_orientation="horizontal" mat_units="in"><pages><page id="56" name="Page 1"><layers>
+<layer id="1" name="Layer 1"><objects>
+<shape id="3362" name="" style="normal"><transform a="3.41143" b="0" c="0" d="0" e="2.57692" f="0" g="857.3" h="37.3666" i="1" />
+<outlines emw="1" emh="1"><path t="u" xmin="0" xmax="72" ymin="0" ymax="72"><pt x="0" y="0" t="l"/><pt x="72" y="0" t="l"/><pt x="72" y="72" t="l"/><pt x="0" y="72" t="l"/></path></outlines></shape>
+<shape_svg id="3352" base_unit="72"><transform a="1" b="0" c="0" d="0" e="1" f="0" g="0" h="0" i="1" />
+<outlines emw="1" emh="1"><path t="u" xmin="0" xmax="96" ymin="0" ymax="96"><pt x="0" y="0" t="l"/><pt x="96" y="0" t="l"/><pt x="96" y="96" t="l"/></path></outlines></shape_svg>
+</objects></layer></layers></page></pages></scal_data></sure_cuts_alot></xml>"#;
+        let doc = import(xml.as_bytes()).unwrap();
+        let right = (857.3 + 3.41143 * 72.0) * MM / 96.0;
+        let b = bounds(&doc.objects[0]);
+        assert!(close(b[2], right) && right < doc.page.width_mm, "{b:?} vs {right}");
+        assert!((right - 291.815).abs() < 0.01, "{right}");
+        // base_unit="72" does not rescale shape_svg: 96 units are 1 in.
+        let b = bounds(&doc.objects[1]);
+        assert!(close(b[2], MM) && close(b[3], MM), "{b:?}");
+    }
+
+    #[test]
+    fn base_unit_still_overrides_when_mat_wu_fixes_the_scale() {
+        let xml = r#"<sure_cuts_alot><scal2_data mat_size="12x12" mat_w="12" mat_h="12" mat_wu="12000" mat_hu="12000" mat_units="in"><pages><page><layers>
+<layer name="L"><objects><shape_svg id="1" base_unit="72"><outlines><path><pt x="0" y="0" t="l"/><pt x="72" y="0" t="l"/></path></outlines></shape_svg></objects></layer></layers></page></pages></scal2_data></sure_cuts_alot>"#;
+        let b = bounds(&import(xml.as_bytes()).unwrap().objects[0]);
+        assert!(close(b[2], MM), "{b:?}");
+    }
     #[test]
     fn closed_curve_starting_on_a_control_point() {
         let xml = r#"<sure_cuts_alot><scal2_data mat_size="12x12" mat_units="in" mat_wu="12000" mat_hu="12000"><pages><page><layers>

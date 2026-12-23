@@ -56,8 +56,8 @@ fn real_files_keep_their_structure() {
             assert_eq!(children.len(), 25);
             assert_eq!(children[0].style.fill, Some(Rgba::rgb(0xFA, 0xBF, 0x68)), "#fabf68 in '1 Dad Beer.svg'");
             assert_eq!(doc.layers[0].color, Rgba::rgb(0xDD, 0, 0));
-            let k = 25.4 / 72.0;
-            assert!((doc.objects[0].transform.translation().x - 96.0 * k).abs() < 1e-9);
+            // 96 units per inch: the group's 96-unit offset is exactly 1 in.
+            assert!((doc.objects[0].transform.translation().x - 25.4).abs() < 1e-9);
         }
     }
 }
