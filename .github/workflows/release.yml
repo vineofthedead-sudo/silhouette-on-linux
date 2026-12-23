@@ -1,0 +1,106 @@
+name: Release
+
+# Builds portable downloads: Linux (USB cutting enabled) and Windows (no libusb; Save as GPGL,
+# SVG, Kit and image export all work). Run it by hand from the Actions tab (workflow_dispatch) to
+# get the archives as workflow artifacts, or push a v* tag to attach them to a GitHub Release.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            exe: ''
+            archive: tar.gz
+            cargo_flags: ''
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+            archive: zip
+            # No USB transport on Windows: no libusb is built or linked.
+            cargo_flags: --no-default-features
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libusb-1.0-0-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build
+        run: >
+          cargo build --release --locked --target ${{ matrix.target }}
+          -p ss-app -p ss-cli ${{ matrix.cargo_flags }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            version="dev-${GITHUB_SHA::7}"
+          fi
+          name="shadowbox-studio-${version}-${{ matrix.name }}"
+          out="target/${{ matrix.target }}/release"
+          mkdir -p "dist/${name}"
+          cp "${out}/shadowbox-studio${{ matrix.exe }}" "${out}/ss-cli${{ matrix.exe }}" README.md DISCLAIMER.md LICENSE "dist/${name}/"
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            cp packaging/70-silhouette-cutters.rules "dist/${name}/"
+          fi
+          cd dist
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            7z a -tzip "${name}.zip" "${name}"
+          else
+            tar czf "${name}.tar.gz" "${name}"
+          fi
+          echo "ARCHIVE=dist/${name}.${{ matrix.archive }}" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shadowbox-studio-${{ matrix.name }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: shadowbox-studio-*
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

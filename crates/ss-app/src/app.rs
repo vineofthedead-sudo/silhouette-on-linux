@@ -18,7 +18,8 @@ use crate::shell::{DockPanel, ShellState, WorkMode, tool_options_available};
 use crate::trace_panel::TracePanel;
 use crate::workspace::{CloseStep, DocumentTab, NEW_MAT_MEDIA, TabId, Workspace};
 
-const OPEN_EXTENSIONS: &[&str] = &["studio3", "studio", "svg", "svgz", "dxf", "craft", "ssrs"];
+const OPEN_EXTENSIONS: &[&str] =
+    &["studio3", "studio", "svg", "svgz", "dxf", "craft", "ssrs", "scut", "scut2", "scut3", "scut4", "scut5", "scut6", "ecal"];
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg"];
 /// Pixel density assumed for placed images, which carry no reliable physical size.
 const IMAGE_DPI: f64 = 96.0;
@@ -356,6 +357,7 @@ impl StudioApp {
             .set_title(title)
             .add_filter("All supported", OPEN_EXTENSIONS)
             .add_filter("Silhouette Studio files", &["studio3", "studio"])
+            .add_filter("Sure Cuts A Lot / eCAL", ss_formats::scut::EXTENSIONS)
             .add_filter("SVG", &["svg", "svgz"])
             .add_filter("DXF", &["dxf"])
             .add_filter("Craft project", &["craft"])

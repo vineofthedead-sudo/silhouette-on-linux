@@ -14,7 +14,7 @@ ss-geom    = { path = "crates/ss-geom" }
 ss-doc     = { path = "crates/ss-doc" }
 ss-formats = { path = "crates/ss-formats" }
 ss-gpgl    = { path = "crates/ss-gpgl" }
-ss-device  = { path = "crates/ss-device" }
+ss-device  = { path = "crates/ss-device", default-features = false }
 ss-config  = { path = "crates/ss-config" }
 ss-text    = { path = "crates/ss-text" }
 

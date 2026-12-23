@@ -1,5 +1,8 @@
 //! Shadowbox Studio: desktop application.
 
+// Release builds on Windows are GUI-subsystem executables so launching one does not open a console window.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod canvas;
 mod cursors;

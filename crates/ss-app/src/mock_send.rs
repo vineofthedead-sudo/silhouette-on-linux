@@ -433,7 +433,10 @@ impl MockSendPanel {
             }
             Err(e) => {
                 self.devices.clear();
-                self.usb_error = Some(format!("USB scan failed: {e}"));
+                self.usb_error = Some(match e {
+                    ss_device::DeviceError::UsbUnavailable => e.to_string(),
+                    e => format!("USB scan failed: {e}"),
+                });
             }
         }
     }
@@ -526,6 +529,10 @@ impl MockSendPanel {
                 }
             }
             OutputTarget::Usb => {
+                if !ss_device::USB_AVAILABLE {
+                    *status = ss_device::USB_UNAVAILABLE_MESSAGE.into();
+                    return;
+                }
                 let Some(info) = self.devices.get(self.selected_usb).cloned() else {
                     *status = "No USB cutter selected — click Refresh USB first".into();
                     return;
@@ -916,7 +923,9 @@ impl MockSendPanel {
         ui.radio_value(&mut self.target, OutputTarget::File, "Export .gpgl File…");
         ui.radio_value(&mut self.target, OutputTarget::Usb, "USB Cutter");
 
-        if self.target == OutputTarget::Usb {
+        if self.target == OutputTarget::Usb && !ss_device::USB_AVAILABLE {
+            ui.colored_label(egui::Color32::from_rgb(235, 170, 80), ss_device::USB_UNAVAILABLE_MESSAGE);
+        } else if self.target == OutputTarget::Usb {
             ui.horizontal(|ui| {
                 if ui.button("Refresh USB").clicked() {
                     self.refresh_usb();

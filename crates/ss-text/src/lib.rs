@@ -17,9 +17,10 @@ const PATH_TOLERANCE_MM: f64 = 0.005;
 /// Slant used when an italic is requested but the family has no italic face.
 const SYNTHETIC_ITALIC_DEG: f64 = 12.0;
 
-const SANS: &[&str] = &["DejaVu Sans", "Liberation Sans", "Noto Sans", "Cantarell", "Adwaita Sans", "Ubuntu", "Arial"];
-const SERIF: &[&str] = &["DejaVu Serif", "Liberation Serif", "Noto Serif", "Times New Roman"];
-const MONO: &[&str] = &["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "JetBrains Mono", "Hack", "Courier New"];
+const SANS: &[&str] =
+    &["DejaVu Sans", "Liberation Sans", "Noto Sans", "Cantarell", "Adwaita Sans", "Ubuntu", "Arial", "Segoe UI", "Tahoma", "Verdana", "Helvetica"];
+const SERIF: &[&str] = &["DejaVu Serif", "Liberation Serif", "Noto Serif", "Times New Roman", "Georgia", "Cambria"];
+const MONO: &[&str] = &["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "JetBrains Mono", "Hack", "Courier New", "Consolas", "Lucida Console"];
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum TextError {
@@ -63,10 +64,16 @@ pub struct FontLibrary {
 }
 
 impl FontLibrary {
-    /// Fonts installed on the system (fontconfig directories, `~/.local/share/fonts`, …).
+    /// Fonts installed on the system (fontconfig directories and `~/.local/share/fonts` on Linux,
+    /// `%SYSTEMROOT%\Fonts` and the per-user font folder on Windows).
     pub fn system() -> Self {
         let mut db = Database::new();
         db.load_system_fonts();
+        #[cfg(windows)]
+        if db.is_empty() {
+            // `SYSTEMROOT` can be unset in stripped-down environments.
+            db.load_fonts_dir("C:\\Windows\\Fonts");
+        }
         Self { db }
     }
 

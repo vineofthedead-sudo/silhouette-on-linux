@@ -28,7 +28,7 @@ enum Cmd {
     },
     /// Show page, layer and object information about design files.
     Inspect {
-        /// Design files (.studio3, .studio, .svg, .svgz, .dxf, .craft, .ssrs).
+        /// Design files (.studio3, .studio, .scut/.scut2-.scut6, .ecal, .svg, .svgz, .dxf, .craft, .ssrs).
         #[arg(required = true)]
         files: Vec<PathBuf>,
         /// Print one JSON object per file instead of text.
@@ -414,7 +414,8 @@ fn convert(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-const DESIGN_EXTENSIONS: &[&str] = &["studio3", "studio", "svg", "svgz", "dxf", "craft", ss_doc::NATIVE_EXTENSION];
+const DESIGN_EXTENSIONS: &[&str] =
+    &["studio3", "studio", "svg", "svgz", "dxf", "craft", ss_doc::NATIVE_EXTENSION, "scut", "scut2", "scut3", "scut4", "scut5", "scut6", "ecal"];
 
 fn design_files(dir: &Path, recursive: bool) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();

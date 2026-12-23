@@ -2,14 +2,15 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
-![Platform](https://img.shields.io/badge/platform-Linux-lightgrey?logo=linux)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey?logo=linux)
 
-**Shadowbox Studio** is an independent, native Linux layered vector and cutter
+**Shadowbox Studio** is an independent, native layered vector and cutter
 studio, written in Rust. It is built for paper piecing, shadow boxes, vinyl and
 other craft cutting, and works with Graphtec-based cutters (Silhouette Cameo,
 Portrait, and similar models).
 
-It opens `.studio3`/`.studio`, `.svg` and `.craft` designs, lets you edit them on a
+It opens `.studio3`/`.studio`, Sure Cuts A Lot / eCAL (`.scut`…`.scut6`, `.ecal`), `.svg` and
+`.craft` designs, lets you edit them on a
 fast native canvas, and drives the cutter directly over USB using the GPGL
 protocol — no Windows, no Wine, no virtual machine.
 
@@ -51,12 +52,13 @@ protocol — no Windows, no Wine, no virtual machine.
 | UI Scale | ✅ Implemented | View → UI Scale presets 80–200 %, `Ctrl+Alt+=` / `-` / `0`; saved across launches; the tab strip and tool rail scroll instead of overflowing |
 | `.studio3` / `.studio` read | ✅ Implemented | Validated against 178 real-world and 39 stock files, including solid/gradient/pattern fills, strokes, placed images, and embedded preview fidelity |
 | `.studio3` / `.studio` write | ❌ Not yet implemented | Use the native `.ssrs` project format, `.craft`, or SVG/DXF export |
+| Sure Cuts A Lot / Craft Edge eCAL read (`.scut`, `.scut2`–`.scut6`, `.ecal`) | ✅ Implemented (plain XML, gzip and ZIP wrapped) | Layers and folders, groups, row-vector transforms, cubic/quadratic outlines, compound paths, `COLORREF` fills and strokes, cut/draw type; unit-tested on SCAL 2 and eCAL fixtures. **Files whose point data contradicts their own declared bounds (found in two commercial library files) are refused, not decoded** |
 | `.craft` (Studio_to_SVG project) read & write | ✅ Implemented | Shapes, text, groups, images, paper and registration marks |
 | SVG / SVGZ import & export | ✅ Implemented | Including gzip and UTF-8/UTF-16 variants, gradients, patterns, dashed strokes, embedded images, background and registration marks |
 | DXF import & export | ✅ Implemented | |
 | Native project format (`.ssrs`) | ✅ Implemented | Lossless JSON format, versioned |
 | GPGL job generation | ✅ Implemented | Force, speed, passes, blade depth (`TC` / Era 3 `TJ`/`TF`), blade offset, overcut, perforation dashes, media clipping, multi-stage tool/pause sequences, cut-order optimisation; images are never cut |
-| USB cutter communication | ✅ Verified on Cameo 1, 2 & 4 | Full libusb transport (`usblp` auto-detach) + job runner; Cameo 1 (`0b4d:1121`), Cameo 2 (`0b4d:112b`), and Cameo 4 (`0b4d:1137`, Era 3 wakeup, `ss-cli probe` optical tool detection, and `ManualBlade` cut) verified live on Linux and wired into the GUI Send panel |
+| USB cutter communication | ✅ Verified on Cameo 1, 2 & 4 (Linux only) | Optional `usb` feature (default on Linux, off or absent elsewhere); full libusb transport (`usblp` auto-detach) + job runner; Cameo 1 (`0b4d:1121`), Cameo 2 (`0b4d:112b`), and Cameo 4 (`0b4d:1137`, Era 3 wakeup, `ss-cli probe` optical tool detection, and `ManualBlade` cut) verified live on Linux and wired into the GUI Send panel |
 | Dual-carriage (tool holder 2) | 🚧 Partial / experimental | GPGL sequences and Era 3 tool queries implemented; unverified on live cut |
 | Print & Cut (registration marks) | 🚧 Partial / experimental | Type 1 marks on the canvas and in SVG export; GPGL mark search (automatic or manual) checked against inkscape-silhouette's values. **Not yet tested on a cutter** |
 | Printing | ❌ Not yet implemented | Export SVG (marks included) and print it from another program |
@@ -83,7 +85,7 @@ A Cargo workspace of small, individually testable crates:
 | `ss-geom` | Geometry kernel: flattening, curve fitting, boolean ops, offsets (on [kurbo](https://docs.rs/kurbo)) |
 | `ss-doc` | Document model (objects, layers, page, registration marks, background) and the undoable editor |
 | `ss-text` | Font discovery ([fontdb](https://docs.rs/fontdb)) and text-to-outline layout ([ab_glyph](https://docs.rs/ab_glyph)) |
-| `ss-formats` | `.studio3`/`.studio` reader, `.craft`, SVG/SVGZ and DXF I/O, native `.ssrs` format |
+| `ss-formats` | `.studio3`/`.studio` and Sure Cuts A Lot / eCAL (`.scut*`, `.ecal`) readers, `.craft`, SVG/SVGZ and DXF I/O, native `.ssrs` format |
 | `ss-gpgl` | GPGL encoder (including registration), cut-order planner, and a full GPGL interpreter used as the virtual cutter |
 | `ss-device` | `Transport` abstraction, USB via `rusb`, virtual cutter, file transport, cancellable job runner |
 | `ss-config` | XDG settings, recent files |
@@ -93,6 +95,29 @@ A Cargo workspace of small, individually testable crates:
 Reverse-engineering notes and the design proposal live in
 [`docs/`](docs/PHASE1_INVESTIGATION.md).
 
+## Windows and portable downloads
+
+Every push of a `v*` tag, and every manual **Run workflow** click on the
+[Release workflow](.github/workflows/release.yml) in the GitHub Actions tab, builds portable
+archives on GitHub's own runners:
+
+| Archive | Contains | Direct USB cutting |
+|---|---|---|
+| `shadowbox-studio-<version>-windows-x86_64.zip` | `shadowbox-studio.exe`, `ss-cli.exe`, `README.md`, `DISCLAIMER.md`, `LICENSE` | No (Linux-only for now) |
+| `shadowbox-studio-<version>-linux-x86_64.tar.gz` | `shadowbox-studio`, `ss-cli`, the same documents and the udev rule | Yes |
+
+For a manual run, open the finished run and download the archive from **Artifacts**. For a tag,
+the archives are attached to the GitHub Release. The Windows archive is a portable folder: unzip
+it anywhere and run `shadowbox-studio.exe`. It needs no installer, no `libusb` and no console
+window. Opening, editing, `.scut`/`.ecal`/`.studio3`/SVG import, **Save as GPGL**, the virtual
+cutter and SVG / Kit / image export all work; the Send panel shows *"Direct USB cutting is
+currently Linux-only; use Save as GPGL or export SVG/Kit files"* in place of a device list.
+Settings live under `%APPDATA%\shadowbox-studio`.
+
+Building yourself: Linux builds USB support by default (the `usb` feature, `libusb-1.0` needed).
+`cargo build --release --no-default-features` leaves it out, and Windows and macOS builds never
+pull in `libusb` even with default features. A CI workflow (`ci.yml`) runs `cargo check --workspace`
+on Ubuntu and Windows for every push and pull request to `main`.
 ## Installation
 
 Shadowbox Studio is built from source. It needs **Rust 1.88 or newer**
@@ -185,7 +210,7 @@ Check that the cutter is detected with `ss-cli devices`.
 
 ### GUI
 
-Open a `.studio3`, `.studio`, `.craft`, `.svg(z)`, `.dxf`, or `.ssrs` file (or
+Open a `.studio3`, `.studio`, `.scut*`, `.ecal`, `.craft`, `.svg(z)`, `.dxf`, or `.ssrs` file (or
 pass it on the command line), edit, then use the **Send** tab. Send targets: a
 connected USB cutter, the built-in **virtual cutter** (shows the simulated tool
 path on the canvas), or a `.gpgl` file for later use.

@@ -6,11 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Direct USB cutting over libusb. Only has an effect on Linux: other targets never pull in libusb.
+default = ["usb"]
+usb = ["dep:rusb"]
+
 [dependencies]
 ss-gpgl.workspace = true
-rusb.workspace = true
 crossbeam-channel.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rusb = { workspace = true, optional = true }
 
 [dev-dependencies]
 ss-geom.workspace = true

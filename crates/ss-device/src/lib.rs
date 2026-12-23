@@ -3,6 +3,10 @@
 //! Silhouette cutters take a plain byte stream: GPGL goes out on a bulk OUT endpoint and replies
 //! come back on bulk IN. The Windows application writes to the device handle with overlapped
 //! `WriteFile`/`ReadFile` and no extra framing (`docs/PHASE1_INVESTIGATION.md` §5.3).
+//!
+//! Direct USB access needs libusb and is compiled only on Linux with the `usb` feature (on by
+//! default). Everywhere else [`enumerate`] reports [`USB_UNAVAILABLE_MESSAGE`] and the file and
+//! virtual transports keep working.
 
 pub mod file;
 pub mod models;
@@ -17,13 +21,15 @@ use ss_gpgl::{DetectedTool, ETX, Status, control};
 pub use file::FileTransport;
 pub use models::{Model, ProtocolEra, find_model};
 pub use runner::{JobEvent, JobHandle, RunOptions, spawn_cut_job, spawn_job};
-pub use usb::{UsbDeviceInfo, UsbTransport, enumerate};
+pub use usb::{UNAVAILABLE_MESSAGE as USB_UNAVAILABLE_MESSAGE, USB_AVAILABLE, UsbDeviceInfo, UsbTransport, enumerate};
 pub use virtual_cutter::{VirtualCutter, VirtualHandle};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
     #[error("USB error: {0}")]
-    Usb(rusb::Error),
+    Usb(String),
+    #[error("{}", usb::UNAVAILABLE_MESSAGE)]
+    UsbUnavailable,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("the cutter did not respond in time")]
@@ -44,6 +50,7 @@ pub enum DeviceError {
     Registration(String),
 }
 
+#[cfg(all(feature = "usb", target_os = "linux"))]
 impl From<rusb::Error> for DeviceError {
     fn from(e: rusb::Error) -> Self {
         match e {
@@ -52,7 +59,7 @@ impl From<rusb::Error> for DeviceError {
             rusb::Error::NoDevice => Self::Disconnected,
             rusb::Error::NotFound => Self::NotFound,
             rusb::Error::Busy => Self::Busy,
-            other => Self::Usb(other),
+            other => Self::Usb(other.to_string()),
         }
     }
 }

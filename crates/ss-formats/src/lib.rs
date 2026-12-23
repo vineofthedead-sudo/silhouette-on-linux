@@ -1,6 +1,6 @@
-//! File formats: Silhouette `.studio` / `.studio3` (read), SVG and DXF (read/write), the
-//! companion app's `.craft` projects (read/write) and the native `.ssrs` project format
-//! (read/write).
+//! File formats: Silhouette `.studio` / `.studio3` (read), Sure Cuts A Lot / eCAL `.scut*` and
+//! `.ecal` (read), SVG and DXF (read/write), the companion app's `.craft` projects (read/write)
+//! and the native `.ssrs` project format (read/write).
 
 pub mod bounds;
 pub mod craft;
@@ -8,6 +8,7 @@ pub mod dimension_sheet;
 pub mod dxf_io;
 pub mod kit;
 pub mod raster;
+pub mod scut;
 pub mod studio;
 pub mod svg;
 
@@ -22,6 +23,8 @@ pub enum FileKind {
     Dxf,
     Native,
     Craft,
+    /// Sure Cuts A Lot (`.scut` … `.scut6`) and Craft Edge eCAL (`.ecal`).
+    Scut,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +39,8 @@ pub enum FormatError {
     Dxf(#[from] dxf_io::DxfError),
     #[error(transparent)]
     Craft(#[from] craft::CraftError),
+    #[error(transparent)]
+    Scut(#[from] scut::ScutError),
     #[error("invalid project file: {0}")]
     Native(#[from] serde_json::Error),
     #[error("unrecognised file type")]
@@ -76,11 +81,16 @@ pub fn detect(data: &[u8], path: Option<&Path>) -> Option<FileKind> {
     if craft::detect(&head) {
         return Some(FileKind::Craft);
     }
+    if scut::detect(&head) {
+        return Some(FileKind::Scut);
+    }
     if head.contains("<svg") {
         return Some(FileKind::Svg);
     }
     let ext = path.and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_ascii_lowercase());
     match ext.as_deref() {
+        // Newer SCAL files can be ZIP archives, which have no readable head.
+        Some(e) if scut::is_scut_extension(e) && (scut::is_zip(data) || head.contains("<scal")) => Some(FileKind::Scut),
         Some("dxf") => Some(FileKind::Dxf),
         Some("svg") | Some("svgz") => Some(FileKind::Svg),
         Some(ss_doc::NATIVE_EXTENSION) => Some(FileKind::Native),
@@ -112,6 +122,7 @@ pub fn open_bytes(data: &[u8], path: Option<&Path>) -> Result<Document, FormatEr
         FileKind::Studio => Ok(studio::to_document(&studio::parse(data)?)),
         FileKind::Svg => Ok(svg::import(&strip_bom_utf8(data), &svg::SvgImportOptions { load_system_fonts: true })?),
         FileKind::Dxf => Ok(dxf_io::import(data)?),
+        FileKind::Scut => Ok(scut::import(data)?),
         FileKind::Native => Ok(Document::from_json(&String::from_utf8_lossy(&strip_bom_utf8(data)))?),
         FileKind::Craft => {
             let p = craft::parse(&String::from_utf8_lossy(&strip_bom_utf8(data)))?;

@@ -10,6 +10,11 @@ license.workspace = true
 name = "shadowbox-studio"
 path = "src/main.rs"
 
+[features]
+# Direct USB cutting (Linux only; a no-op elsewhere). Build with --no-default-features to drop libusb.
+default = ["usb"]
+usb = ["ss-device/usb"]
+
 [dependencies]
 ss-geom.workspace = true
 ss-doc.workspace = true
