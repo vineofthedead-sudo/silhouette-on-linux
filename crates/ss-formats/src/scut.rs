@@ -30,9 +30,11 @@
 //!   A SCAL 2 document without `mat_wu` is 96 units per inch throughout; there `base_unit="72"` is
 //!   ignored, because real files (`cow.scut`, `1 Dad Beer.scut2`) only fit their mat at 96.
 //!
-//! Some commercial libraries ship cut files whose `<pt>` values do not describe the shape: they disagree
-//! with the file's own declared path bounds. Those points are not decoded. [`import`] reports
-//! [`ScutError::Scrambled`] for them instead of returning distorted geometry.
+//! SCAL 2.3+, SCAL 3 and Craft Edge eCAL files offset `<pt x y>` coordinates using the integer
+//! attributes `<outlines emx>` and `<path i s>` (with 1-based path and point indices). Those
+//! offsets are removed before applying shape/group transforms and unit scaling. If a file's decoded
+//! points still contradict its own declared path bounds, [`import`] reports [`ScutError::Scrambled`]
+//! instead of returning distorted geometry.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -245,6 +247,10 @@ impl<'a> Node<'a> {
 
     fn num(&self, key: &str) -> Option<f64> {
         self.attr(key)?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+    }
+
+    fn int(&self, key: &str) -> Option<u64> {
+        self.attr(key)?.trim().parse::<u64>().ok()
     }
 
     fn flag(&self, key: &str, default: bool) -> bool {
@@ -604,19 +610,46 @@ fn near(a: Pt, b: Pt) -> bool {
     (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4
 }
 
+/// Coordinate offset added to `<pt x y>` values in SCAL 2.3+ / SCAL 3 / eCAL files when
+/// `<outlines>` carries `emx` and `<path>` carries `s`.
+///
+/// `path_i` and `pt_i` are 1-based (`path_i` defaults to `1`, `pt_i` to `1..=n`). Each successive
+/// subpath doubles the bit-shift applied to `emx`/`s` (`1 << (path_i - 1)`, which equals `1` for
+/// path 1, `2` for path 2, `4` for path 3, etc., vanishing past shift 11 under the 11/12-bit masks).
+fn decode_offset(emx: u64, path_i: u64, s: u64, pt_i: u64) -> (f64, f64) {
+    let shift = path_i.saturating_sub(1);
+    let scaled = |v: u64| if shift < 64 { v.wrapping_shl(shift as u32) } else { 0 };
+    let kx = scaled(emx).wrapping_add(s);
+    let ky = emx.wrapping_add(scaled(s));
+    let x_off = ((kx << 1) & 0x7FF) + (pt_i.wrapping_shl((emx & 0xF) as u32) & 0xFFF);
+    let y_off = ((ky << 1) & 0xF7F) + ((emx.wrapping_add(s) >> (pt_i % 16)) & 0xFFF);
+    (x_off as f64, y_off as f64)
+}
+
 fn shape_object(node: &Node, ctx: &mut Ctx, layer: LayerId) -> Option<Object> {
     let base = node.num("base_unit").filter(|b| *b > 0.0).filter(|_| ctx.honor_base_unit);
     let k = base.map_or(ctx.doc_k, |b| MM_PER_IN / b);
     let outlines = node.child("outlines")?;
+    let emx = outlines.int("emx");
     let (style, cut) = style_of(node);
     let mut path = BezPath::new();
     let mut seen: Option<[f64; 4]> = None;
     let mut declared: Option<[f64; 4]> = None;
     for p in outlines.named("path") {
+        let path_i = p.int("i").unwrap_or(1);
+        let path_s = p.int("s");
         let pts: Vec<Pt> = p
             .named("pt")
-            .filter_map(|pt| {
-                let (x, y) = (pt.num("x")?, pt.num("y")?);
+            .enumerate()
+            .filter_map(|(idx, pt)| {
+                let (raw_x, raw_y) = (pt.num("x")?, pt.num("y")?);
+                let (x, y) = if let (Some(emx), Some(s)) = (emx, path_s) {
+                    let pt_i = pt.int("i").unwrap_or((idx + 1) as u64);
+                    let (x_off, y_off) = decode_offset(emx, path_i, s, pt_i);
+                    (raw_x - x_off, raw_y - y_off)
+                } else {
+                    (raw_x, raw_y)
+                };
                 Some(Pt { x, y, on: pt.attr("t").map(str::trim) != Some("co") })
             })
             .collect();
@@ -624,7 +657,10 @@ fn shape_object(node: &Node, ctx: &mut Ctx, layer: LayerId) -> Option<Object> {
             let b = seen.get_or_insert([q.x, q.y, q.x, q.y]);
             *b = [b[0].min(q.x), b[1].min(q.y), b[2].max(q.x), b[3].max(q.y)];
         }
-        if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (p.num("xmin"), p.num("xmax"), p.num("ymin"), p.num("ymax")) {
+        if let (Some(x0), Some(x1), Some(y0), Some(y1)) = (p.num("xmin"), p.num("xmax"), p.num("ymin"), p.num("ymax"))
+            && x0 <= x1
+            && y0 <= y1
+        {
             let d = declared.get_or_insert([x0, y0, x1, y1]);
             *d = [d[0].min(x0), d[1].min(y0), d[2].max(x1), d[3].max(y1)];
         }
@@ -731,8 +767,8 @@ mod tests {
 <objects>
 <shape_svg  id="5" name="box" fill_color="6864890" style="normal" visible="true" locked="false" base_unit="72" >
 <transform a="1" b="0" c="0" d="0" e="1" f="0" g="96" h="192" i="1" />
-<outlines emw="1" emh="1" emx="26007" >
-<path i="1" t="u" s="5" xmin="0" xmax="96" ymin="0" ymax="192" >
+<outlines emw="1" emh="1" >
+<path i="1" t="u" xmin="0" xmax="96" ymin="0" ymax="192" >
 <pt i="1" x="0" y="0" t="l" />
 <pt i="2" x="96" y="0" t="l" />
 <pt i="3" x="96" y="192" t="l" />
@@ -1093,6 +1129,60 @@ mod tests {
     }
 
     #[test]
+    fn decodes_emx_coordinate_offsets_before_transform_and_bounds_check() {
+        // Encode a 2-path shape (1x2 in rect + 0.5x0.5 in inner square) and a 12th subpath using
+        // real-world emx/s values, with a group/shape scale + translation.
+        let emx = 23_196u64;
+        let encode_path = |path_i: u64, s: u64, omit_indices: bool, pts: &[(f64, f64)]| {
+            let mut out = if omit_indices {
+                format!(r#"<path t="u" s="{s}" xmin="0" xmax="96" ymin="0" ymax="192">"#)
+            } else {
+                format!(r#"<path i="{path_i}" t="u" s="{s}" xmin="0" xmax="96" ymin="0" ymax="192">"#)
+            };
+            for (idx, &(x, y)) in pts.iter().enumerate() {
+                let pt_i = (idx + 1) as u64;
+                let (xo, yo) = decode_offset(emx, path_i, s, pt_i);
+                if omit_indices {
+                    out.push_str(&format!(r#"<pt x="{}" y="{}" t="l"/>"#, x + xo, y + yo));
+                } else {
+                    out.push_str(&format!(r#"<pt i="{pt_i}" x="{}" y="{}" t="l"/>"#, x + xo, y + yo));
+                }
+            }
+            out.push_str("</path>");
+            out
+        };
+        let p1 = encode_path(1, 3641, true, &[(0.0, 0.0), (96.0, 0.0), (96.0, 192.0), (0.0, 192.0)]);
+        let p2 = encode_path(2, 4051, false, &[(24.0, 24.0), (72.0, 24.0), (72.0, 72.0), (24.0, 72.0)]);
+        let p3 = encode_path(3, 86, false, &[(10.0, 10.0), (20.0, 10.0), (20.0, 20.0)]);
+        let p12 = encode_path(12, 1357, false, &[(30.0, 30.0), (40.0, 30.0), (40.0, 40.0)]);
+        let xml = format!(
+            r#"<sure_cuts_alot><scal2_data mat_size="12x12" mat_w="12" mat_h="12" mat_units="in"><pages><page><layers>
+<layer name="L"><objects>
+<shape_svg id="1" name="encoded" fill_color="6864890" base_unit="72">
+<transform a="1" b="0" c="0" d="0" e="1" f="0" g="96" h="48" i="1" />
+<outlines emw="1" emh="1" emx="{emx}">{p1}{p2}{p3}{p12}</outlines>
+</shape_svg>
+</objects></layer></layers></page></pages></scal2_data></sure_cuts_alot>"#
+        );
+        let doc = import(xml.as_bytes()).unwrap();
+        assert_eq!(doc.objects.len(), 1);
+        let b = bounds(&doc.objects[0]);
+        // Decoded 0..96 x 0..192 shifted by (96, 48) at 96 units/in = [1..2 in] x [0.5..2.5 in].
+        assert!(close(b[0], MM) && close(b[1], 0.5 * MM) && close(b[2], 2.0 * MM) && close(b[3], 2.5 * MM), "{b:?}");
+    }
+
+    #[test]
+    fn uninitialized_sentinel_bounds_are_ignored() {
+        // Real SCAL 2/3 files leave uncomputed paths with xmin="999999" ymin="999999" xmax="0" ymax="0".
+        let xml = r#"<sure_cuts_alot><scal2_data mat_size="12x12" mat_units="in"><pages><page><layers>
+<layer name="L"><objects>
+<shape id="1"><outlines><path xmin="999999" xmax="0" ymin="999999" ymax="0"><pt x="0" y="0" t="l"/><pt x="72" y="72" t="l"/></path></outlines></shape>
+</objects></layer></layers></page></pages></scal2_data></sure_cuts_alot>"#;
+        let doc = import(xml.as_bytes()).unwrap();
+        assert_eq!(doc.objects.len(), 1);
+    }
+
+    #[test]
     fn points_that_contradict_declared_bounds_are_refused() {
         // Declared bounds 0..10 but points near 5000: the geometry cannot be trusted.
         let xml = r#"<sure_cuts_alot><scal_data mat_size="12x12" mat_units="in"><pages><page><layers>
@@ -1102,6 +1192,12 @@ mod tests {
         assert!(matches!(import(xml.as_bytes()), Err(ScutError::Scrambled)));
         let doc = import_with(xml.as_bytes(), &ImportOptions { reject_scrambled: false }).unwrap();
         assert_eq!(doc.objects.len(), 1);
+        // Even with emx/s present, genuinely bogus decoded points are still refused.
+        let bogus_emx = r#"<sure_cuts_alot><scal2_data mat_size="12x12" mat_units="in"><pages><page><layers>
+<layer name="L"><objects>
+<shape_svg id="1"><outlines emx="100"><path i="1" s="50" xmin="0" xmax="10" ymin="0" ymax="10"><pt i="1" x="90000" y="90000" t="l"/><pt i="2" x="90100" y="90200" t="l"/></path></outlines></shape_svg>
+</objects></layer></layers></page></pages></scal2_data></sure_cuts_alot>"#;
+        assert!(matches!(import(bogus_emx.as_bytes()), Err(ScutError::Scrambled)));
         // The honest fixtures declare bounds that hold their points.
         assert!(import(scal2().as_bytes()).is_ok() && import(ecal().as_bytes()).is_ok());
     }
