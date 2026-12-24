@@ -2,7 +2,8 @@
 
 ![Rust](https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust)
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
-![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey?logo=linux)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-lightgrey?logo=linux)[![Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/vineofthecosmos)
+
 
 **Shadowbox Studio** is an independent, native layered vector and cutter
 studio, written in Rust. It is built for paper piecing, shadow boxes, vinyl and
