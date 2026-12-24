@@ -298,6 +298,11 @@ the device job runner, and an end-to-end CLI smoke test.
 - [inkscape-silhouette](https://github.com/fablabnbg/inkscape-silhouette), for
   documenting the GPGL protocol and the registration-mark sequence.
 
+## Support
+
+Shadowbox Studio is free and open-source. If it saved you time or helped rescue your files, you can leave a tip on [Ko-fi](https://ko-fi.com/vineofthecosmos).
+
+
 ## License
 
 [GPL-3.0-or-later](LICENSE). See also [DISCLAIMER.md](DISCLAIMER.md).
